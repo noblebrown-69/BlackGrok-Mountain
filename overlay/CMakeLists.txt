@@ -20,6 +20,9 @@ if(NOT SDL2_FOUND)
     set(SDL_SHARED OFF CACHE BOOL "" FORCE)
     set(SDL_STATIC ON CACHE BOOL "" FORCE)
     set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    if(WIN32)
+        set(SDL_FORCE_STATIC_VCRT ON CACHE BOOL "" FORCE)
+    endif()
     FetchContent_Declare(sdl2_src
         URL https://github.com/libsdl-org/SDL/releases/download/release-2.30.9/SDL2-2.30.9.tar.gz
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
@@ -72,6 +75,7 @@ target_link_libraries(blackgrok-mountain PRIVATE bgm_imgui OpenGL::GL)
 
 # ---- HTTP: libcurl on Linux, WinHTTP (system DLL) on Windows -----------------
 if(WIN32)
+    target_compile_definitions(blackgrok-mountain PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS SDL_MAIN_HANDLED)
     target_link_libraries(blackgrok-mountain PRIVATE winhttp)
     # Static runtime keeps the portable .exe free of redistributable DLLs.
     set_property(TARGET blackgrok-mountain bgm_imgui PROPERTY

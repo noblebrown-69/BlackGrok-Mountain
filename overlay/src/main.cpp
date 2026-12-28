@@ -555,6 +555,12 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
             "armory_url = https://armory.example/{realm}/{name}\n"
             "warcraftlogs_url = https://classic.warcraftlogs.com/character/{region}/{realm}/{name}\n",
             cfg, err);
+        bgm::AppConfig defaults;
+        check(!defaults.watchMode, "config: Watch mode is opt-in and off by default");
+        bgm::AppConfig enabled;
+        std::string err2;
+        const bool okOn = bgm::parseAppConfig("watch_mode = true\n", enabled, err2);
+        check(okOn && enabled.watchMode, "config: watch_mode = true enables Watch mode");
         check(ok && !cfg.watchMode && cfg.autoWowhead && !cfg.ahApiUrl.empty() && !cfg.armoryUrl.empty() &&
                   !cfg.warcraftlogsUrl.empty(),
               "config parser reads v0.3 watch_mode and lookup URL keys");

@@ -1,7 +1,7 @@
 # BlackGrok Mountain
 
 A lightweight, semi-transparent, cross-platform heads-up AI companion overlay for
-**World of Warcraft: Forever (1.60.1)**, paired with a small, ToS-safe companion
+**World of Warcraft: Forever (1.60.1)**, paired with a small, read-only companion
 Lua addon.
 
 The overlay is a movable, slightly transparent window that sits above the game.
@@ -14,14 +14,15 @@ built from the same C++20 source.
 
 > **Status: Milestone 2 (v0.3.0).** Adds live Wowhead Classic lookups,
 > configurable Auction House & Armory/WarcraftLogs lookups, slash commands
-> (`/help`, `/wowhead`, `/ah`, `/quest`, `/combat`, `/status`), proactive
-> **Watch** mode with rate-limited alert cards and one-click **Ask Bot**, a
+> (`/help`, `/wowhead`, `/ah`, `/quest`, `/combat`, `/status`), opt-in proactive
+> **Watch** mode (off by default) with rate-limited alert cards and one-click **Ask Bot**, a
 > `--install-addon` CLI helper, a Linux AppImage build script, and GitHub
 > Actions CI building both Linux and Windows `.exe` artifacts on every push.
 
 ## The HUD
 
-- **Header bar:** title, **Watch** toggle (proactive coach alerts), **bot
+- **Header bar:** title, **Watch** toggle (opt-in proactive coach alerts,
+  off by default), **bot
   picker** (from `config.ini`), opacity button (slider from 35% to 100%),
   collapse/expand, and close. Drag the window by any empty part of the header;
   resize it from any edge or corner.
@@ -44,19 +45,31 @@ your local game context, so a fresh clone can try the HUD right away.
 
 ## Safety boundary
 
-BlackGrok Mountain is designed to stay inside Blizzard's rules for addons and
-third-party tools:
+BlackGrok Mountain is a **read-only overlay**, designed to stay within the
+rules. Being clean with respect to anti-cheat and being approved by Blizzard
+are different claims, so they are kept separate here.
 
-- **Read-only.** It only reads files the game already writes (combat logs and
-  `SavedVariables`) and, optionally, captures the game window the same way a
-  screen recorder or streaming overlay does.
-- **Zero memory reading.** It never attaches to or inspects the game process.
-- **Zero DLL or input injection.** It never loads code into the game and never
-  sends keystrokes, clicks, or commands to it.
-- **Zero automated targeting.** It may *suggest* a mob, zone, or `/target`
-  macro, but the player always clicks or presses the key.
-- **No networking from inside the game.** The Lua addon cannot and does not talk
-  to the network; all lookups happen in the overlay.
+1. **Lua companion addon.** Uses only Blizzard's sanctioned UI API: zero
+   protected calls, no networking, no targeting, and no file I/O beyond writing
+   its own `SavedVariables`. All lookups happen in the overlay, never inside
+   the game.
+2. **Overlay window and file readers (anti-cheat clean).** A standard
+   borderless, always-on-top desktop window, the same class of window as
+   Discord or OBS. It reads only files WoW itself writes
+   (`Logs/WoWCombatLog-*.txt` and `SavedVariables`) and, optionally, captures
+   the game window the way a screen recorder does. Zero memory reading, zero
+   DLL or process injection, zero input synthesis, and zero automated
+   targeting: it may *suggest* a mob, zone, or `/target` macro, but the player
+   always clicks or presses the key.
+3. **AI advisor and Blizzard policy.** Anti-cheat cleanliness is not the same
+   as Blizzard's approval. Blizzard does not pre-approve third-party tools,
+   enforcement is opaque, and use is at the player's own risk. Proactive
+   **Watch** mode is opt-in and off by default, so the default experience is
+   purely user-initiated Q&A: you ask, the overlay answers, and you act.
+
+**Display mode:** run WoW: Forever in **Windowed (Fullscreen)** / borderless
+fullscreen, not exclusive fullscreen. In exclusive fullscreen the operating
+system keeps the overlay behind the game window.
 
 ## Architecture at a glance
 
@@ -174,6 +187,14 @@ Global keys: `opacity`, `active_bot`, `wow_root`, `watch_mode`, `auto_wowhead`, 
 Every question carries a compact context block: character, level, class, zone,
 coordinates, active quests, and recent combat events.
 
+**Privacy:** because every question attaches live character/zone/quest/combat
+context, pointing the overlay at a local OpenAI-compatible endpoint keeps all
+game context on your machine, whereas a cloud or Grok Bot endpoint sends that
+context off-box.
+
+`watch_mode` is `false` by default (opt-in). Set `watch_mode = true` to enable
+proactive Watch alerts at startup.
+
 ## Overlay options
 
 | Option | Meaning |
@@ -225,6 +246,9 @@ Enable it on the character screen, then type `/bgm` in game for status,
 `/bgm snapshot` to record a fresh snapshot, or `/bgm help`.
 
 For live combat context, turn on combat logging in game with `/combatlog`.
+
+Set the game's display mode to **Windowed (Fullscreen)** (borderless) so the
+overlay can stay on top of it.
 
 ## Collaboration workflow
 

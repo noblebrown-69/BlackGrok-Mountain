@@ -39,7 +39,7 @@ struct AppConfig {
     std::string activeBot;     // id
     float opacity = 0.90f;
     std::string wowRoot;
-    bool watchMode = true;
+    bool watchMode = false;    // opt-in proactive Watch; off by default
     bool autoWowhead = true;
     std::string ahApiUrl;
     std::string armoryUrl;

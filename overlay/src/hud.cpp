@@ -245,7 +245,7 @@ struct App {
     bool focusInput = true;
     bool scrollToBottom = true;
 
-    bool watchMode = true;
+    bool watchMode = false;
     GameWatcher watcher;
     double copiedUntil = 0.0;
 
@@ -480,7 +480,7 @@ void drawHeader(App& app, ImFont* bold) {
         const float txY = wpBtn.y + (btn - ImGui::GetTextLineHeight()) * 0.5f;
         dl->AddText(ImVec2(wpBtn.x + 20.0f, txY), col(app.watchMode ? kText : kMuted), "Watch");
         if (hov) {
-            ImGui::SetTooltip("Proactive Watch mode (%s)\nAlerts on zone, quest, level, death, and damage spikes",
+            ImGui::SetTooltip("Opt-in proactive watcher (%s)\nOff by default; read-only, no automated input.\nAlerts on zone, quest, level, death, and damage spikes",
                               app.watchMode ? "ON" : "OFF");
         }
     }
@@ -954,6 +954,9 @@ int runHud(const HudOptions& opts) {
     if (opts.demoState) {
         demoRoot = writeDemoRoot();
         app.opts.wowRoot = demoRoot.string();
+        // The demo showcases the opt-in Watch alert card, so turn Watch on for
+        // this session only. Normal launches keep Watch off unless enabled.
+        app.watchMode = true;
     }
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {

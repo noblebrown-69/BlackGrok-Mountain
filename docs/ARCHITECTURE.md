@@ -101,5 +101,23 @@ No source reads game memory, injects code, or sends input.
 
 ## Safety boundary (applies to every milestone)
 
-Read-only. Zero memory reading. Zero DLL or input injection. Zero automated
-targeting. The overlay may suggest; the player acts.
+A read-only overlay, designed to stay within the rules. Anti-cheat cleanliness
+and Blizzard policy approval are separate claims:
+
+1. **Lua companion addon.** Uses only Blizzard's sanctioned UI API: zero
+   protected calls, no networking, no targeting, and no file I/O beyond its own
+   `SavedVariables`.
+2. **Overlay window and file readers (anti-cheat clean).** A standard borderless
+   always-on-top desktop window, the same class as Discord or OBS, reading only
+   files WoW itself writes (`Logs/WoWCombatLog-*.txt` and `SavedVariables`).
+   Zero memory reading, zero DLL or process injection, zero input synthesis,
+   zero automated targeting.
+3. **AI advisor and Blizzard policy.** Anti-cheat cleanliness is not Blizzard
+   policy approval. Blizzard does not pre-approve third-party tools,
+   enforcement is opaque, and use is at the player's own risk. Proactive Watch
+   is opt-in and off by default, so the default experience is purely
+   user-initiated Q&A.
+
+The overlay may suggest; the player acts. The game must run in Windowed
+(Fullscreen) / borderless fullscreen, not exclusive fullscreen, or the OS keeps
+the overlay behind the game window.

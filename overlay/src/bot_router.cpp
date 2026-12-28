@@ -37,6 +37,11 @@ bool parseBool(const std::string& v, bool fallback) {
     return fallback;
 }
 
+// Design note: the JSON helpers here (and the scanner below) are hand-rolled on
+// purpose, a zero-external-header tradeoff. It keeps the single binary lean with
+// zero extra dependencies and handles UTF-16 surrogate pairs correctly, at the
+// cost of assuming well-formed JSON responses. Swap in nlohmann/json later if
+// stricter parsing of malformed replies is ever needed.
 std::string jsonEscape(const std::string& s) {
     std::string o;
     o.reserve(s.size() + 8);

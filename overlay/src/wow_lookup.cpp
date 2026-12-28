@@ -59,6 +59,11 @@ void appendUtf8(std::string& out, unsigned cp) {
     }
 }
 
+// Design note: JsonReader is a hand-rolled JSON scanner on purpose, a
+// zero-external-header tradeoff. It keeps the single binary lean with zero extra
+// dependencies and handles UTF-16 surrogate pairs correctly, at the cost of
+// assuming well-formed JSON responses. Swap in nlohmann/json later if stricter
+// parsing is ever needed.
 class JsonReader {
 public:
     explicit JsonReader(const std::string& s) : s_(s) {}

@@ -1,9 +1,10 @@
 ## Interface: 16001
 ## Title: BlackGrok Mountain
-## Notes: Read-only companion addon for the BlackGrok Mountain overlay.
+## Notes: Read-only companion addon for the BlackGrok Mountain overlay. Grok minimap button and in-game quest panel.
 ## Author: noblebrown-69
-## Version: 0.1.0
+## Version: 0.4.0
 ## X-License: MIT
 ## SavedVariables: BlackGrokMountainDB
 
+QuestData.lua
 BlackGrokMountain.lua

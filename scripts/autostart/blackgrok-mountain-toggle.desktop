@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=BlackGrok Mountain: show/hide HUD
+Comment=Toggles the BlackGrok Mountain HUD. Useful on Wayland, where global hotkeys are limited.
+Exec=blackgrok-mountain --toggle
+Terminal=false
+NoDisplay=true

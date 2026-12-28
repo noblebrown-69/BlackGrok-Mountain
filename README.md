@@ -12,7 +12,9 @@ and look things up on Wowhead, the Armory, combat logs, and the Auction House.
 Ships as a single **Linux AppImage** and a single **portable Windows `.exe`**,
 built from the same C++20 source.
 
-> **Status: Milestone 2 (v0.3.0).** Adds live Wowhead Classic lookups,
+> **Status: v0.4.0.** Adds an in-game Grok minimap button and quest panel to the companion addon, plus a `--watch-wow` auto-start mode with a global show/hide hotkey (**Ctrl+Shift+G**).
+>
+> **Milestone 2 (v0.3.0).** Adds live Wowhead Classic lookups,
 > configurable Auction House & Armory/WarcraftLogs lookups, slash commands
 > (`/help`, `/wowhead`, `/ah`, `/quest`, `/combat`, `/status`), opt-in proactive
 > **Watch** mode (off by default) with rate-limited alert cards and one-click **Ask Bot**, a
@@ -42,6 +44,104 @@ built from the same C++20 source.
 
 With no configuration, the picker offers **Demo / Offline**, which answers from
 your local game context, so a fresh clone can try the HUD right away.
+
+
+## In-game Grok button and quest panel (v0.4.0)
+
+The companion addon adds a small **Grok button on the minimap**:
+
+- **Left-click** opens or closes the in-game **BlackGrok panel**.
+- **Drag** moves the button around the minimap (its position is saved).
+- **Right-click** hides the button; `/bgm minimap` shows it again.
+- **Hover** shows a tooltip that explains the button and tells you the
+  **desktop HUD hotkey: `Ctrl+Shift+G`**, which shows or hides the HUD, and how
+  to start the HUD (`blackgrok-mountain --watch-wow` or login auto-start).
+
+The panel has a search box over a small bundled quest list. Type `Mankrik`
+(or "where's Mankrik's wife?") to see the quest, the quest giver or objective
+NPC, the zone and coordinates, and whether the quest is in your quest log.
+The same hotkey hint appears at the bottom of the panel. The panel is movable,
+and Escape closes it.
+
+Slash commands:
+
+| Command | Action |
+| --- | --- |
+| `/bgm` or `/blackgrok` | Open or close the quest panel. |
+| `/bgm find <text>` | Open the panel and search, e.g. `/bgm find Mankrik`. Any other text after `/bgm` also searches. |
+| `/bgm minimap` | Show or hide the minimap button. |
+| `/bgm status` | Show the latest snapshot status (what plain `/bgm` printed before v0.4.0). |
+| `/bgm snapshot` | Record a fresh snapshot now. |
+| `/bgm help` | List commands. |
+
+Quest data lives in `addon/BlackGrokMountain/QuestData.lua`, separate from the
+addon logic, with its format documented at the top of the file. The starter set
+is small; every coordinate was checked against the map pins on the matching
+Wowhead Classic NPC page, and each entry cites its source. Add entries by
+copying an existing block. The data is original work under this repository's
+MIT license and does not include Questie or other GPL databases.
+
+The addon only uses the game's UI API. It cannot start programs or talk to the
+HUD, and it does not use pixel or screen-reading tricks to signal the overlay.
+The minimap button opens the in-game panel; the desktop HUD is shown with the
+hotkey.
+
+## HUD auto-start and the show/hide hotkey
+
+```sh
+blackgrok-mountain --watch-wow
+```
+
+`--watch-wow` starts the HUD **hidden** and keeps it resident. About once a
+second it checks the process list for the WoW client (`Wow.exe`, including
+under Proton/Wine on Linux). When WoW starts, the HUD stays hidden until you
+ask for it. When WoW exits, the HUD hides and the watcher keeps waiting for the
+next launch. In watch mode, Escape and the HUD's close button hide the window
+instead of quitting the watcher.
+
+**Default hotkey: `Ctrl+Shift+G`** toggles the HUD. Change it with
+`hud_hotkey = Ctrl+Alt+B` in `config.ini` or `--hotkey <combo>`; a hotkey needs
+at least one modifier. If you change it, the in-game tooltip still says
+`Ctrl+Shift+G`, so keep the default unless you also edit `HUD_HOTKEY` in
+`BlackGrokMountain.lua`.
+
+| Platform | Global hotkey behavior |
+| --- | --- |
+| Windows | `RegisterHotKey`. Works system-wide. If another app already owns the combination, the HUD logs that and `--toggle` still works. |
+| Linux, X11 session | `XGrabKey` on the root window through libX11 (loaded at runtime). Works system-wide. |
+| Linux, Wayland session | Limited. Wayland does not let apps grab global keys. The X11 grab through XWayland only sees keys while an XWayland window has focus, so it is not reliable. Bind a desktop keyboard shortcut to `blackgrok-mountain --toggle` instead. |
+
+`--toggle` asks the running HUD to show or hide, and exits with an error if no
+HUD is running. Only one HUD instance owns the toggle channel; a second
+`--watch-wow` exits.
+
+### Start the watcher at login
+
+**Linux (systemd user service):**
+
+```sh
+mkdir -p ~/.local/bin ~/.config/systemd/user
+cp blackgrok-mountain ~/.local/bin/
+cp scripts/autostart/blackgrok-mountain-watch.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now blackgrok-mountain-watch.service
+```
+
+Or copy `scripts/autostart/blackgrok-mountain-watch.desktop` into
+`~/.config/autostart/` (the binary must be on `PATH`). For Wayland, also add a
+custom keyboard shortcut in your desktop settings that runs
+`blackgrok-mountain --toggle`.
+
+**Windows (Startup folder):**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\autostart\install-autostart-windows.ps1 -ExePath C:\path\to\blackgrok-mountain.exe
+```
+
+This creates a "BlackGrok Mountain watcher" shortcut in your Startup folder
+(`shell:startup`) that runs `blackgrok-mountain.exe --watch-wow`. Remove it with
+`-Remove`. Alternatively, create a Task Scheduler task "At log on" that starts
+the same command.
 
 ## Safety boundary
 
@@ -182,7 +282,7 @@ Each bot is a `[bot.<id>]` section:
 | `auth_header` | Optional header name for the key (default `Authorization: Bearer <key>`). |
 | `timeout` | Request timeout in seconds (default 60). |
 
-Global keys: `opacity`, `active_bot`, `wow_root`, `watch_mode`, `auto_wowhead`, `ah_api_url`, `armory_url`, `warcraftlogs_url`.
+Global keys: `opacity`, `active_bot`, `wow_root`, `watch_mode`, `auto_wowhead`, `ah_api_url`, `armory_url`, `warcraftlogs_url`, `hud_hotkey` (default `Ctrl+Shift+G`).
 
 Every question carries a compact context block: character, level, class, zone,
 coordinates, active quests, and recent combat events.
@@ -209,6 +309,9 @@ proactive Watch alerts at startup.
 | `--install-addon` | Copy `addon/BlackGrokMountain` into `_forever_/Interface/AddOns/`. |
 | `--force` | Allow `--install-addon` to overwrite existing addon files. |
 | `--wowhead <query>` | Run a Wowhead Classic lookup from the command line and exit. |
+| `--watch-wow` | Start hidden and stay resident, following the WoW process. Show or hide with `Ctrl+Shift+G` or `--toggle`. |
+| `--toggle` | Ask the running HUD to show or hide, then exit. |
+| `--hotkey <combo>` | Show/hide hotkey for this run (default `Ctrl+Shift+G`). |
 | `--help` | Show usage. |
 
 ## Prebuilt CI artifacts & Linux AppImage
@@ -242,8 +345,10 @@ Or copy the `addon/BlackGrokMountain` folder manually into your WoW Forever AddO
 - Linux (Wine/Proton): the same `_forever_/Interface/AddOns/` folder inside
   your Wine prefix or Proton compatdata directory.
 
-Enable it on the character screen, then type `/bgm` in game for status,
-`/bgm snapshot` to record a fresh snapshot, or `/bgm help`.
+Enable it on the character screen. The Grok button appears on the minimap;
+click it or type `/bgm` to open the quest panel. `/bgm status` shows the latest
+snapshot, `/bgm snapshot` records a fresh snapshot, and `/bgm help` lists commands.
+The installer copies every file in `addon/BlackGrokMountain/`, including `QuestData.lua`.
 
 For live combat context, turn on combat logging in game with `/combatlog`.
 

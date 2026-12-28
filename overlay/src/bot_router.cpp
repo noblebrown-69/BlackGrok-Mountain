@@ -255,6 +255,8 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             out.armoryUrl = value;
         } else if (key == "warcraftlogs_url") {
             out.warcraftlogsUrl = value;
+        } else if (key == "hud_hotkey") {
+            out.hudHotkey = value;
         } else {
             out.warnings.push_back(where + "unknown key '" + key + "' ignored");
         }

@@ -25,6 +25,8 @@
 #include "watcher.hpp"
 #include "wow_lookup.hpp"
 #include "wow_paths.hpp"
+#include "hotkey.hpp"
+#include "wow_process.hpp"
 
 namespace fs = std::filesystem;
 
@@ -49,6 +51,10 @@ void printUsage() {
               << "  --install-addon        install companion addon into _forever_/Interface/AddOns\n"
               << "  --force                allow --install-addon to overwrite existing addon files\n"
               << "  --wowhead <query>      run a Wowhead Classic lookup from the CLI and exit\n"
+              << "  --watch-wow            start hidden; stay resident and follow the WoW process\n"
+              << "                         (show/hide with " << bgm::kDefaultHotkey << " or --toggle)\n"
+              << "  --toggle               ask the running HUD to show or hide, then exit\n"
+              << "  --hotkey <combo>       show/hide hotkey (default " << bgm::kDefaultHotkey << ")\n"
               << "  --help                 show this help\n";
 }
 
@@ -118,7 +124,19 @@ bool installAddon(const std::string& wowRoot, const fs::path& exeDir, bool force
     const fs::path tocDst = destDir / "BlackGrokMountain.toc";
     const fs::path luaDst = destDir / "BlackGrokMountain.lua";
 
-    if (!force && (fs::exists(tocDst, ec) || fs::exists(luaDst, ec))) {
+    // Every regular file in the addon folder (the .toc, the Lua files, and any
+    // bundled data or icon) is installed, so new files need no installer change.
+    std::vector<fs::path> addonFiles;
+    ec.clear();  // an earlier probe of a missing path may have set ec
+    for (const auto& entry : fs::directory_iterator(srcDir, ec)) {
+        if (entry.is_regular_file(ec)) addonFiles.push_back(entry.path());
+    }
+    std::sort(addonFiles.begin(), addonFiles.end());
+
+    bool anyExists = fs::exists(tocDst, ec) || fs::exists(luaDst, ec);
+    for (const auto& f : addonFiles)
+        if (fs::exists(destDir / f.filename(), ec)) anyExists = true;
+    if (!force && anyExists) {
         message = "Addon already exists at " + destDir.string() + " (pass --force to overwrite).";
         return false;
     }
@@ -129,15 +147,14 @@ bool installAddon(const std::string& wowRoot, const fs::path& exeDir, bool force
         return false;
     }
     const auto opts = force ? fs::copy_options::overwrite_existing : fs::copy_options::none;
-    fs::copy_file(tocSrc, tocDst, opts, ec);
-    if (ec) {
-        message = "Failed to copy BlackGrokMountain.toc: " + ec.message();
-        return false;
-    }
-    fs::copy_file(luaSrc, luaDst, opts, ec);
-    if (ec) {
-        message = "Failed to copy BlackGrokMountain.lua: " + ec.message();
-        return false;
+    (void)tocSrc;
+    (void)luaSrc;
+    for (const auto& f : addonFiles) {
+        fs::copy_file(f, destDir / f.filename(), opts, ec);
+        if (ec) {
+            message = "Failed to copy " + f.filename().string() + ": " + ec.message();
+            return false;
+        }
     }
 
     message = "Installed BlackGrokMountain addon to " + destDir.string();
@@ -627,6 +644,71 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         fs::remove_all(tmpRoot, ec);
     }
 
+    // 12. Hotkey parsing, WoW process names, and addon data file install.
+    {
+        bgm::HotkeySpec hk;
+        std::string err;
+        check(bgm::parseHotkey("Ctrl+Shift+G", hk, err) && hk.ctrl && hk.shift && !hk.alt && hk.key == 'G' &&
+                  hk.display == "Ctrl+Shift+G",
+              "hotkey: default Ctrl+Shift+G parses");
+        check(std::string(bgm::kDefaultHotkey) == "Ctrl+Shift+G", "hotkey: default matches the addon tooltip (Ctrl+Shift+G)");
+        check(bgm::parseHotkey(" shift + ctrl + g ", hk, err) && hk.display == "Ctrl+Shift+G",
+              "hotkey: order, case, and spaces are normalized");
+        check(!bgm::parseHotkey("G", hk, err), "hotkey: bare key without modifier is rejected");
+        check(!bgm::parseHotkey("Ctrl+Shift+Foo", hk, err), "hotkey: unknown key name is rejected");
+        bgm::AppConfig hc;
+        std::string herr;
+        check(bgm::parseAppConfig("hud_hotkey = Alt+Shift+B\n", hc, herr) && hc.hudHotkey == "Alt+Shift+B",
+              "config: hud_hotkey is read");
+
+        check(bgm::isWowExecutableName("Wow.exe") && bgm::isWowExecutableName("C:\\Program Files (x86)\\World of Warcraft\\_forever_\\Wow.exe") &&
+                  bgm::isWowExecutableName("/games/wow.exe"),
+              "watch-wow: recognizes Wow.exe with or without a Windows/Unix path");
+        check(!bgm::isWowExecutableName("wowup-cf") && !bgm::isWowExecutableName("WowUp.exe") &&
+                  !bgm::isWowExecutableName("blackgrok-mountain") && !bgm::isWowExecutableName(""),
+              "watch-wow: ignores WowUp, launchers, and the overlay itself");
+
+        const fs::path tmpRoot = makeTempDir("addon-data");
+        const fs::path fakeAddonSrc = tmpRoot / "src_addon";
+        const fs::path wowDir = tmpRoot / "WoW";
+        fs::create_directories(fakeAddonSrc);
+        fs::create_directories(wowDir / "_forever_" / "Interface" / "AddOns");
+        writeFile(fakeAddonSrc / "BlackGrokMountain.toc", "## Title: BlackGrok Mountain\nQuestData.lua\n");
+        writeFile(fakeAddonSrc / "BlackGrokMountain.lua", "-- test addon\n");
+        writeFile(fakeAddonSrc / "QuestData.lua", "BlackGrokMountainQuestData = {}\n");
+        std::string msg;
+        const fs::path installedDir = wowDir / "_forever_" / "Interface" / "AddOns" / "BlackGrokMountain";
+        check(installAddon(wowDir.string(), exeDir, false, msg, fakeAddonSrc) &&
+                  fs::is_regular_file(installedDir / "QuestData.lua"),
+              "install-addon: copies bundled QuestData.lua alongside the .toc and .lua");
+        std::error_code ec;
+        fs::remove_all(tmpRoot, ec);
+
+        // Real addon sources, when reachable from the build or repo.
+        const fs::path realSrc = findAddonSource(exeDir);
+        if (realSrc.empty()) {
+            std::cout << "[skip] addon source folder not found from this working directory\n";
+        } else {
+            std::ifstream toc(realSrc / "BlackGrokMountain.toc");
+            std::stringstream ts;
+            ts << toc.rdbuf();
+            std::ifstream data(realSrc / "QuestData.lua");
+            std::stringstream ds;
+            ds << data.rdbuf();
+            std::ifstream lua(realSrc / "BlackGrokMountain.lua");
+            std::stringstream ls;
+            ls << lua.rdbuf();
+            ++checks;
+            const bool ok = ts.str().find("QuestData.lua") != std::string::npos &&
+                            ds.str().find("Mankrik") != std::string::npos &&
+                            ls.str().find(bgm::kDefaultHotkey) != std::string::npos &&
+                            ls.str().find("/blackgrok") != std::string::npos;
+            std::cout << (ok ? "[ok]   " : "[fail] ")
+                      << "addon: .toc loads QuestData.lua, data mentions Mankrik, tooltip hotkey matches default, /blackgrok exists\n";
+            failures += !ok;
+        }
+    }
+
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";
     std::cout << (failures ? "self-test FAILED" : "self-test PASSED") << "\n";
     return failures ? 1 : 0;
@@ -642,6 +724,7 @@ fs::path exeDirectory(const char* argv0) {
 
 int main(int argc, char** argv) {
     bool version = false, test = false, demo = false, doInstallAddon = false, forceInstall = false;
+    bool watchWow = false, doToggle = false;
     std::string wowRoot, configPath, wowheadQuery;
     bgm::HudOptions hud;
     hud.exeDir = exeDirectory(argv[0]);
@@ -658,9 +741,15 @@ int main(int argc, char** argv) {
             doInstallAddon = true;
         } else if (arg == "--force") {
             forceInstall = true;
+        } else if (arg == "--watch-wow") {
+            watchWow = true;
+        } else if (arg == "--toggle") {
+            doToggle = true;
         } else if (arg == "--help" || arg == "-h") {
             printUsage();
             return 0;
+        } else if (arg == "--hotkey" && i + 1 < argc) {
+            hud.hotkey = argv[++i];
         } else if ((arg == "--wow-root" || arg == "--config" || arg == "--exit-after" || arg == "--window-pos" || arg == "--wowhead") &&
                    i + 1 < argc) {
             const std::string value = argv[++i];
@@ -682,6 +771,12 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (doToggle) {
+        std::string detail;
+        const bool ok = bgm::sendToggleToRunningInstance(detail);
+        (ok ? std::cout : std::cerr) << detail << "\n";
+        return ok ? 0 : 1;
+    }
     if (version) {
         std::cout << "blackgrok-mountain " << kVersion << "\n";
         return 0;
@@ -702,5 +797,6 @@ int main(int argc, char** argv) {
     hud.wowRoot = wowRoot;
     hud.configPath = configPath;
     hud.demoState = demo;
+    hud.watchWow = watchWow;
     return bgm::runHud(hud);
 }

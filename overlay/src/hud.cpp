@@ -24,6 +24,10 @@
 #include "watcher.hpp"
 #include "wow_lookup.hpp"
 #include "wow_paths.hpp"
+#include "hotkey.hpp"
+#include "wow_process.hpp"
+#include <atomic>
+#include <iostream>
 
 namespace fs = std::filesystem;
 
@@ -255,6 +259,10 @@ struct App {
     bool showOpacity = false;
     int expandedW = 560, expandedH = 660;
     bool running = true;
+    bool watchWow = false;     // --watch-wow session
+    bool visible = true;
+    bool wowRunning = false;
+    bool hideRequested = false;
 
     double lastPoll = -10.0;
     bool dragging = false;
@@ -536,7 +544,10 @@ void drawHeader(App& app, ImFont* bold) {
         }
     }
     ImGui::SameLine(0, gap);
-    if (iconButton("##close", Icon::Close, "Close")) app.running = false;
+    if (iconButton("##close", Icon::Close, app.watchWow ? "Hide (watcher keeps running)" : "Close")) {
+        if (app.watchWow) app.hideRequested = true;
+        else app.running = false;
+    }
 }
 
 void drawContextStrip(App& app) {
@@ -973,6 +984,8 @@ int runHud(const HudOptions& opts) {
     const int winW = 560, winH = 660;
     Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | SDL_WINDOW_RESIZABLE |
                    SDL_WINDOW_ALWAYS_ON_TOP | SDL_WINDOW_ALLOW_HIGHDPI;
+    app.watchWow = opts.watchWow;
+    if (opts.watchWow) flags |= SDL_WINDOW_HIDDEN;
     app.window = SDL_CreateWindow("BlackGrok Mountain",
                                   opts.windowX >= 0 ? opts.windowX : SDL_WINDOWPOS_CENTERED,
                                   opts.windowY >= 0 ? opts.windowY : SDL_WINDOWPOS_CENTERED,
@@ -1037,6 +1050,61 @@ int runHud(const HudOptions& opts) {
         app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, hello, false, 0, {}, {}});
     }
 
+    // Show/hide hotkey and the --toggle channel.
+    std::atomic<int> toggleRequests{0};
+    HotkeySpec hotkey;
+    {
+        std::string wanted = !opts.hotkey.empty() ? opts.hotkey
+                             : !app.config.hudHotkey.empty() ? app.config.hudHotkey
+                                                             : kDefaultHotkey;
+        std::string err;
+        if (!parseHotkey(wanted, hotkey, err)) {
+            std::cerr << "hotkey: " << err << "; using " << kDefaultHotkey << "\n";
+            parseHotkey(kDefaultHotkey, hotkey, err);
+        }
+    }
+    ToggleServer toggleServer;
+    {
+        std::string detail;
+        if (!toggleServer.start(&toggleRequests, detail) && opts.watchWow) {
+            std::cerr << "watch-wow: " << detail << "; exiting\n";
+            toggleServer.stop();
+            ImGui_ImplOpenGL3_Shutdown();
+            ImGui_ImplSDL2_Shutdown();
+            ImGui::DestroyContext();
+            SDL_GL_DeleteContext(gl);
+            SDL_DestroyWindow(app.window);
+            SDL_Quit();
+            return 0;
+        }
+    }
+    HotkeyListener hotkeys;
+    const HotkeyStatus hk = hotkeys.start(hotkey, &toggleRequests);
+    std::cout << "hotkey: " << hk.detail << " [" << hotkeyBackendName(hk.backend) << "]" << std::endl;
+
+    int seenToggles = 0;
+    auto setVisible = [&](bool show) {
+        if (show == app.visible) return;
+        app.visible = show;
+        if (show) {
+            SDL_ShowWindow(app.window);
+            SDL_RaiseWindow(app.window);
+        } else {
+            SDL_HideWindow(app.window);
+        }
+        std::cout << "hud: " << (show ? "shown" : "hidden") << std::endl;
+    };
+    double lastWowCheck = -10.0;
+    bool wowSeen = false;
+    if (opts.watchWow) {
+        app.visible = false;
+        app.wowRunning = wowIsRunning();
+        wowSeen = app.wowRunning;
+        std::cout << "watch-wow: waiting" << (app.wowRunning ? " (WoW is running; HUD hidden until " + hotkey.display + ")"
+                                                             : " for WoW to start")
+                  << std::endl;
+    }
+
     const auto startTime = Clock::now();
     float lastOpacity = -1.0f;
     bool wasCollapsed = false;
@@ -1053,14 +1121,41 @@ int runHud(const HudOptions& opts) {
                 if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE &&
                     e.window.windowID == SDL_GetWindowID(app.window))
                     app.running = false;
-                if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE && !io.WantTextInput)
-                    app.running = false;
+                if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE && !io.WantTextInput) {
+                    if (app.watchWow) app.hideRequested = true;
+                    else app.running = false;
+                }
             } while (SDL_PollEvent(&e));
         }
         ++frame;
 
         const double elapsed = std::chrono::duration<double>(Clock::now() - startTime).count();
         if (opts.exitAfterSeconds > 0 && elapsed >= opts.exitAfterSeconds) app.running = false;
+
+        const int toggles = toggleRequests.load();
+        if (toggles != seenToggles) {
+            seenToggles = toggles;
+            setVisible(!app.visible);
+        }
+        if (app.hideRequested) {
+            app.hideRequested = false;
+            setVisible(false);
+        }
+        if (opts.watchWow && elapsed - lastWowCheck >= 1.0) {
+            lastWowCheck = elapsed;
+            const bool now = wowIsRunning();
+            if (now != app.wowRunning) {
+                app.wowRunning = now;
+                if (now) {
+                    wowSeen = true;
+                    std::cout << "watch-wow: WoW started; HUD stays hidden until " << hotkey.display << std::endl;
+                } else {
+                    std::cout << "watch-wow: WoW exited; hiding HUD" << std::endl;
+                    setVisible(false);
+                }
+            }
+        }
+        (void)wowSeen;
 
         if (elapsed - app.lastPoll > 1.0) {
             app.lastPoll = elapsed;
@@ -1082,6 +1177,8 @@ int runHud(const HudOptions& opts) {
             lastOpacity = app.opacity;
         }
 
+        if (!app.visible) continue;
+
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
@@ -1098,6 +1195,8 @@ int runHud(const HudOptions& opts) {
         SDL_GL_SwapWindow(app.window);
     }
 
+    hotkeys.stop();
+    toggleServer.stop();
     app.worker.reset();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();

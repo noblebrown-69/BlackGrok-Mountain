@@ -1,0 +1,24 @@
+# systemd user service: start the BlackGrok Mountain watcher at login.
+# The watcher stays hidden and waits for WoW (Wow.exe, also under Proton/Wine).
+# Press Ctrl+Shift+G to show or hide the HUD.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp scripts/autostart/blackgrok-mountain-watch.service ~/.config/systemd/user/
+#   # edit ExecStart if the binary is not in ~/.local/bin
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now blackgrok-mountain-watch.service
+
+[Unit]
+Description=BlackGrok Mountain HUD watcher (waits for WoW)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/blackgrok-mountain --watch-wow
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

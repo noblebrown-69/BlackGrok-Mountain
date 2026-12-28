@@ -1,13 +1,25 @@
 -- BlackGrok Mountain companion addon
 -- Read-only. Records a snapshot of the player into BlackGrokMountainDB
 -- (SavedVariables) so the desktop overlay can read it after /reload or logout.
--- No protected calls, no targeting, no network.
+-- Adds a Grok minimap button and an in-game quest panel fed by QuestData.lua.
+-- No protected calls, no targeting, no network, and no link to the overlay
+-- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.1.0"
+local VERSION = "0.4.0"
 local PREFIX = "|cffd8a657BlackGrok Mountain|r: "
+
+-- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
+local HUD_HOTKEY = "Ctrl+Shift+G"
+local HUD_START = "blackgrok-mountain --watch-wow"
 
 local MAX_BAGS = 5          -- backpack (0) plus four equipped bags
 local EQUIP_SLOTS = 19      -- head through tabard
+local MAX_RESULTS = 6
+local MINIMAP_RADIUS = 80
+
+local BGM = {}
+_G.BlackGrokMountain = BGM   -- exposed for the offline test harness
+BGM.HUD_HOTKEY = HUD_HOTKEY
 
 -- Call fn(...) safely; returns nil if fn is missing or errors.
 local function safe(fn, ...)
@@ -20,6 +32,23 @@ local function safe(fn, ...)
     end
     return a, b, c, d
 end
+
+local function trim(s)
+    s = tostring(s or "")
+    if type(strtrim) == "function" then
+        return strtrim(s)
+    end
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function db()
+    if type(BlackGrokMountainDB) ~= "table" then
+        BlackGrokMountainDB = {}
+    end
+    return BlackGrokMountainDB
+end
+
+-- ---------------------------------------------------------------- snapshot
 
 local function snapshotCharacter()
     local className, classFile = safe(UnitClass, "player")
@@ -135,56 +164,494 @@ local function snapshotGear()
 end
 
 local function snapshot(reason)
-    if type(BlackGrokMountainDB) ~= "table" then
-        BlackGrokMountainDB = {}
-    end
-    local db = BlackGrokMountainDB
-    db.version = VERSION
-    db.reason = reason
-    db.updated = safe(time) or 0
-    db.character = snapshotCharacter()
-    db.zone = snapshotZone()
-    db.quests = snapshotQuests()
-    db.bags = snapshotBags()
-    db.gear = snapshotGear()
-    return db
+    local d = db()
+    d.version = VERSION
+    d.reason = reason
+    d.updated = safe(time) or 0
+    d.character = snapshotCharacter()
+    d.zone = snapshotZone()
+    d.quests = snapshotQuests()
+    d.bags = snapshotBags()
+    d.gear = snapshotGear()
+    return d
 end
 
+-- ---------------------------------------------------------------- quest search
+
+local function lower(s)
+    return string.lower(tostring(s or ""))
+end
+
+-- Words of the query, lowercased. Apostrophes are kept ("mankrik's").
+local STOP_WORDS = {
+    where = true, is = true, are = true, the = true, who = true, what = true,
+    at = true, ["in"] = true, to = true, a = true, of = true, my = true,
+    how = true, ["do"] = true, i = true, ["for"] = true,
+}
+
+local function words(query)
+    local out = {}
+    for w in lower(trim(query)):gmatch("%S+") do
+        w = w:gsub("^[%p]+", ""):gsub("[%p]+$", "")
+        -- "where's" / "who's" count as question words, not search terms.
+        if STOP_WORDS[w] or STOP_WORDS[(w:gsub("'s$", ""))] then
+            w = ""
+        end
+        if w ~= "" then
+            out[#out + 1] = w
+        end
+    end
+    return out
+end
+
+local function haystack(e)
+    local parts = { e.quest, e.npc, e.zone, e.note, e.role }
+    if type(e.keywords) == "table" then
+        for _, k in ipairs(e.keywords) do
+            parts[#parts + 1] = k
+        end
+    end
+    return lower(table.concat(parts, " "))
+end
+
+-- Returns matching entries (best first) and the total number of matches.
+function BGM.Search(query, limit)
+    local data = BlackGrokMountainQuestData
+    local results = {}
+    if type(data) ~= "table" then
+        return results, 0
+    end
+    local ws = words(query)
+    if #ws == 0 then
+        return results, 0
+    end
+    local scored = {}
+    for i, e in ipairs(data) do
+        if type(e) == "table" then
+            local hay = haystack(e)
+            local hits, score = 0, 0
+            for _, w in ipairs(ws) do
+                if hay:find(w, 1, true) then
+                    hits = hits + 1
+                    if lower(e.npc):find(w, 1, true) then score = score + 3 end
+                    if lower(e.quest):find(w, 1, true) then score = score + 2 end
+                end
+            end
+            -- Every word must match, so "mankrik wife" stays specific.
+            if hits == #ws then
+                scored[#scored + 1] = { entry = e, score = score, order = i }
+            end
+        end
+    end
+    table.sort(scored, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.order < b.order
+    end)
+    for i = 1, math.min(#scored, limit or MAX_RESULTS) do
+        results[i] = scored[i].entry
+    end
+    return results, #scored
+end
+
+-- "in your quest log", "complete", "turned in", or nil when unknown.
+function BGM.QuestStatus(entry)
+    if type(entry) ~= "table" or not entry.questID then
+        return nil
+    end
+    local id = entry.questID
+    if C_QuestLog then
+        if C_QuestLog.IsQuestFlaggedCompleted and safe(C_QuestLog.IsQuestFlaggedCompleted, id) then
+            return "turned in"
+        end
+        if C_QuestLog.IsOnQuest and safe(C_QuestLog.IsOnQuest, id) then
+            if C_QuestLog.IsComplete and safe(C_QuestLog.IsComplete, id) then
+                return "in your quest log (complete)"
+            end
+            return "in your quest log"
+        end
+    end
+    local d = BlackGrokMountainDB
+    if type(d) == "table" and type(d.quests) == "table" then
+        for _, q in ipairs(d.quests) do
+            if q.questID == id or (q.title and entry.quest and lower(q.title) == lower(entry.quest)) then
+                return q.complete and "in your quest log (complete)" or "in your quest log"
+            end
+        end
+    end
+    return nil
+end
+
+local ROLE_LABEL = { giver = "Quest giver", objective = "Objective", ["turn-in"] = "Turn-in" }
+
+-- One display line per result, plus an optional second line.
+function BGM.FormatResult(e)
+    local role = ROLE_LABEL[e.role or ""] or "NPC"
+    local head = string.format("|cffffd100%s|r  |cffaaaaaa(%s)|r", tostring(e.quest or "?"), tostring(e.questID or "-"))
+    local where = string.format("%s: |cffd8a657%s|r - %s", role, tostring(e.npc or "?"), tostring(e.zone or "?"))
+    if type(e.x) == "number" and type(e.y) == "number" then
+        where = where .. string.format("  %.1f, %.1f", e.x, e.y)
+    end
+    local status = BGM.QuestStatus(e)
+    if status then
+        where = where .. "  |cff8fbf6a[" .. status .. "]|r"
+    end
+    return head, where, e.note
+end
+
+function BGM.PlayerLocation()
+    local z = snapshotZone()
+    local zone = z.name or z.mapName
+    if not zone then
+        return "Location unavailable"
+    end
+    if z.x and z.y then
+        return string.format("You are in %s at %.1f, %.1f", zone, z.x, z.y)
+    end
+    return "You are in " .. zone
+end
+
+-- ---------------------------------------------------------------- hint text
+
+function BGM.TooltipLines()
+    return {
+        "|cffd8a657BlackGrok Mountain|r",
+        "|cffffffffLeft-click|r to open the quest panel.",
+        "|cffffffffDrag|r to move this button around the minimap.",
+        "|cffffffffRight-click|r to hide this button (/bgm minimap shows it).",
+        " ",
+        "|cffd8a657Desktop HUD hotkey:|r |cffffffff" .. HUD_HOTKEY .. "|r",
+        "Press |cffffffff" .. HUD_HOTKEY .. "|r to show or hide the BlackGrok HUD.",
+        "|cffaaaaaaThe HUD must be running: start it with|r",
+        "|cffaaaaaa" .. HUD_START .. "  (or enable auto-start at login).|r",
+        "|cffaaaaaaOn Wayland, bind a shortcut to: blackgrok-mountain --toggle|r",
+    }
+end
+
+function BGM.PanelHint()
+    return "Desktop HUD: press |cffffffff" .. HUD_HOTKEY .. "|r to show or hide it. " ..
+        "Start it with |cffffffff" .. HUD_START .. "|r or enable auto-start at login."
+end
+
+-- ---------------------------------------------------------------- panel
+
+local panel, searchBox, statusText, resultLines
+
+local function setShown(frame, shown)
+    if not frame then return end
+    if shown then
+        if frame.Show then frame:Show() end
+    else
+        if frame.Hide then frame:Hide() end
+    end
+end
+
+local function isShown(frame)
+    if frame and frame.IsShown then
+        return safe(frame.IsShown, frame) and true or false
+    end
+    return false
+end
+
+local function paint(frame, r, g, b, a)
+    if not (frame and frame.CreateTexture) then return end
+    local t = frame:CreateTexture(nil, "BACKGROUND")
+    t:SetAllPoints(frame)
+    if t.SetColorTexture then
+        t:SetColorTexture(r, g, b, a)
+    elseif t.SetTexture then
+        t:SetTexture(r, g, b, a)
+    end
+    return t
+end
+
+local function font(fs, size)
+    if fs and fs.SetFont then
+        safe(fs.SetFont, fs, "Fonts\\FRIZQT__.TTF", size or 12, "")
+    end
+end
+
+function BGM.RefreshResults(query)
+    if not resultLines then return end
+    local results, total = BGM.Search(query)
+    for i, row in ipairs(resultLines) do
+        local e = results[i]
+        if e then
+            local head, where, note = BGM.FormatResult(e)
+            row.head:SetText(head)
+            row.where:SetText(where)
+            row.note:SetText(note or "")
+            setShown(row, true)
+        else
+            setShown(row, false)
+        end
+    end
+    local q = trim(query)
+    local msg
+    if q == "" then
+        local n = type(BlackGrokMountainQuestData) == "table" and #BlackGrokMountainQuestData or 0
+        msg = string.format("Type a quest, NPC, or place, e.g. Mankrik. %d bundled entries.", n)
+    elseif total == 0 then
+        msg = "No bundled match for \"" .. q .. "\". Ask the desktop HUD (" .. HUD_HOTKEY .. ") for a live lookup."
+    else
+        msg = string.format("%d match%s for \"%s\"%s", total, total == 1 and "" or "es", q,
+            total > #results and string.format(" (showing %d)", #results) or "")
+    end
+    if statusText then
+        statusText:SetText(msg .. "   |cff9c8d7a" .. BGM.PlayerLocation() .. "|r")
+    end
+    return results, total
+end
+
+local function makePanel()
+    if panel or type(CreateFrame) ~= "function" then return panel end
+    panel = CreateFrame("Frame", "BlackGrokMountainPanel", UIParent)
+    panel:SetSize(380, 330)
+    panel:SetPoint("CENTER", UIParent, "CENTER", 0, 80)
+    panel:SetFrameStrata("DIALOG")
+    panel:SetClampedToScreen(true)
+    panel:SetMovable(true)
+    panel:EnableMouse(true)
+    panel:RegisterForDrag("LeftButton")
+    panel:SetScript("OnDragStart", function(self) self:StartMoving() end)
+    panel:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+    paint(panel, 0.07, 0.06, 0.05, 0.94)
+    if panel.SetBackdrop then
+        safe(panel.SetBackdrop, panel, { edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 12 })
+    end
+
+    local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -12)
+    title:SetText("|cffd8a657BlackGrok Mountain|r")
+
+    local close = CreateFrame("Button", nil, panel, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -2, -2)
+
+    searchBox = CreateFrame("EditBox", "BlackGrokMountainSearch", panel, "InputBoxTemplate")
+    searchBox:SetSize(330, 22)
+    searchBox:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, -40)
+    searchBox:SetAutoFocus(false)
+    searchBox:SetMaxLetters(60)
+    searchBox:SetScript("OnTextChanged", function(self)
+        BGM.RefreshResults(self:GetText())
+    end)
+    searchBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    searchBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+
+    resultLines = {}
+    for i = 1, MAX_RESULTS do
+        local row = CreateFrame("Frame", nil, panel)
+        row:SetSize(350, 40)
+        row:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -70 - (i - 1) * 40)
+        row.head = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        row.head:SetPoint("TOPLEFT", row, "TOPLEFT", 0, 0)
+        row.head:SetJustifyH("LEFT")
+        row.where = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        row.where:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -13)
+        row.where:SetJustifyH("LEFT")
+        row.note = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        row.note:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -25)
+        row.note:SetJustifyH("LEFT")
+        row.note:SetWidth(340)
+        resultLines[i] = row
+    end
+
+    statusText = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    statusText:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 14, 34)
+    statusText:SetWidth(352)
+    statusText:SetJustifyH("LEFT")
+
+    local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    hint:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 14, 10)
+    hint:SetWidth(352)
+    hint:SetJustifyH("LEFT")
+    font(hint, 10)
+    hint:SetText(BGM.PanelHint())
+
+    -- Let Escape close the panel like other Blizzard windows.
+    if type(UISpecialFrames) == "table" then
+        table.insert(UISpecialFrames, "BlackGrokMountainPanel")
+    end
+    panel:Hide()
+    return panel
+end
+
+function BGM.TogglePanel(show)
+    local p = makePanel()
+    if not p then return end
+    local want = show
+    if want == nil then want = not isShown(p) end
+    setShown(p, want)
+    if want then
+        BGM.RefreshResults(searchBox and searchBox:GetText() or "")
+        if searchBox and searchBox.SetFocus then searchBox:SetFocus() end
+    end
+end
+
+function BGM.RunSearch(query)
+    BGM.TogglePanel(true)
+    if searchBox and searchBox.SetText then
+        searchBox:SetText(query or "")
+    end
+    return BGM.RefreshResults(query or "")
+end
+
+-- ---------------------------------------------------------------- minimap button
+
+local mmButton
+
+local function placeButton(angle)
+    if not (mmButton and Minimap) then return end
+    local a = math.rad(angle or 200)
+    mmButton:ClearAllPoints()
+    mmButton:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * MINIMAP_RADIUS, math.sin(a) * MINIMAP_RADIUS)
+end
+
+local function dragUpdate()
+    if not (Minimap and Minimap.GetCenter and GetCursorPosition) then return end
+    local mx, my = Minimap:GetCenter()
+    local cx, cy = GetCursorPosition()
+    local scale = (Minimap.GetEffectiveScale and Minimap:GetEffectiveScale()) or 1
+    if not (mx and cx) then return end
+    cx, cy = cx / scale, cy / scale
+    local angle = math.deg(math.atan2(cy - my, cx - mx))
+    db().minimapAngle = angle
+    placeButton(angle)
+end
+
+local function showTooltip(self)
+    if not GameTooltip then return end
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    for i, line in ipairs(BGM.TooltipLines()) do
+        if i == 1 then
+            GameTooltip:SetText(line)
+        else
+            GameTooltip:AddLine(line, 1, 1, 1, true)
+        end
+    end
+    GameTooltip:Show()
+end
+
+local function makeMinimapButton()
+    if mmButton or type(CreateFrame) ~= "function" or not Minimap then return mmButton end
+    mmButton = CreateFrame("Button", "BlackGrokMountainMinimapButton", Minimap)
+    mmButton:SetSize(31, 31)
+    mmButton:SetFrameStrata("MEDIUM")
+    mmButton:SetFrameLevel(8)
+    mmButton:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    mmButton:RegisterForDrag("LeftButton")
+    mmButton:SetMovable(true)
+
+    local icon = mmButton:CreateTexture(nil, "BACKGROUND")
+    icon:SetSize(20, 20)
+    icon:SetPoint("CENTER", mmButton, "CENTER", 0, 1)
+    icon:SetTexture("Interface\\Icons\\INV_Misc_Head_Dragon_Black")
+    if icon.SetTexCoord then icon:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+
+    local border = mmButton:CreateTexture(nil, "OVERLAY")
+    border:SetSize(53, 53)
+    border:SetPoint("TOPLEFT", mmButton, "TOPLEFT", 0, 0)
+    border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+
+    mmButton:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+
+    mmButton:SetScript("OnClick", function(_, button)
+        if button == "RightButton" then
+            db().minimapHidden = true
+            setShown(mmButton, false)
+            print(PREFIX .. "minimap button hidden. Type /bgm minimap to show it again.")
+        else
+            BGM.TogglePanel()
+        end
+    end)
+    mmButton:SetScript("OnDragStart", function(self)
+        self:SetScript("OnUpdate", dragUpdate)
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+    mmButton:SetScript("OnDragStop", function(self)
+        self:SetScript("OnUpdate", nil)
+    end)
+    mmButton:SetScript("OnEnter", showTooltip)
+    mmButton:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+
+    placeButton(db().minimapAngle or 200)
+    setShown(mmButton, not db().minimapHidden)
+    return mmButton
+end
+
+function BGM.ToggleMinimap(show)
+    local b = makeMinimapButton()
+    if not b then
+        print(PREFIX .. "minimap button unavailable on this client.")
+        return
+    end
+    local hidden = db().minimapHidden and true or false
+    local wantShown = show
+    if wantShown == nil then wantShown = hidden end
+    db().minimapHidden = not wantShown
+    setShown(b, wantShown)
+    print(PREFIX .. "minimap button " .. (wantShown and "shown." or "hidden."))
+end
+
+-- ---------------------------------------------------------------- chat commands
+
 local function printStatus()
-    local db = BlackGrokMountainDB
-    if type(db) ~= "table" or not db.character then
+    local d = BlackGrokMountainDB
+    if type(d) ~= "table" or not d.character then
         print(PREFIX .. "no snapshot yet. Try /bgm snapshot")
         return
     end
-    local c, z = db.character, db.zone or {}
+    local c, z = d.character, d.zone or {}
     print(PREFIX .. string.format("%s-%s, level %s %s, in %s",
         tostring(c.name), tostring(c.realm), tostring(c.level),
         tostring(c.class), tostring(z.name)))
     print(PREFIX .. string.format("%d quests, %d/%d bag slots used, last snapshot: %s",
-        #(db.quests or {}), (db.bags and db.bags.used) or 0,
-        (db.bags and db.bags.slots) or 0, tostring(db.reason)))
+        #(d.quests or {}), (d.bags and d.bags.used) or 0,
+        (d.bags and d.bags.slots) or 0, tostring(d.reason)))
 end
 
 local function printHelp()
     print(PREFIX .. "commands:")
-    print("  /bgm           show the latest snapshot status")
-    print("  /bgm snapshot  record a fresh snapshot now")
-    print("  /bgm help      show this help")
+    print("  /bgm               open or close the quest panel")
+    print("  /bgm find <text>   search bundled quest help, e.g. /bgm find Mankrik")
+    print("  /bgm minimap       show or hide the Grok minimap button")
+    print("  /bgm status        show the latest snapshot status")
+    print("  /bgm snapshot      record a fresh snapshot now")
+    print("  /bgm help          show this help")
+    print("  /blackgrok         same as /bgm")
+    print("  Desktop HUD: press " .. HUD_HOTKEY .. " to show or hide it.")
 end
 
-SLASH_BLACKGROKMOUNTAIN1 = "/bgm"
-SlashCmdList.BLACKGROKMOUNTAIN = function(msg)
-    local cmd = string.lower(strtrim(msg or ""))
-    if cmd == "" or cmd == "status" then
+local function handleCommand(msg)
+    msg = trim(msg)
+    local cmd, rest = msg:match("^(%S*)%s*(.-)$")
+    cmd = string.lower(cmd or "")
+    if cmd == "" then
+        BGM.TogglePanel()
+    elseif cmd == "find" or cmd == "search" then
+        BGM.RunSearch(rest)
+    elseif cmd == "minimap" then
+        BGM.ToggleMinimap()
+    elseif cmd == "status" then
         printStatus()
     elseif cmd == "snapshot" then
         snapshot("command")
         print(PREFIX .. "snapshot recorded.")
         printStatus()
-    else
+    elseif cmd == "help" then
         printHelp()
+    else
+        -- "/bgm Mankrik" searches directly.
+        BGM.RunSearch(msg)
     end
 end
+
+SLASH_BLACKGROKMOUNTAIN1 = "/bgm"
+SLASH_BLACKGROKMOUNTAIN2 = "/blackgrok"
+SlashCmdList.BLACKGROKMOUNTAIN = handleCommand
+
+-- ---------------------------------------------------------------- events
 
 local pending = false
 local frame = CreateFrame("Frame")
@@ -194,10 +661,15 @@ local function scheduleSnapshot(reason)
         return
     end
     pending = true
-    C_Timer.After(1, function()
+    if C_Timer and C_Timer.After then
+        C_Timer.After(1, function()
+            pending = false
+            snapshot(reason)
+        end)
+    else
         pending = false
         snapshot(reason)
-    end)
+    end
 end
 
 frame:RegisterEvent("PLAYER_LOGIN")
@@ -211,7 +683,9 @@ frame:SetScript("OnEvent", function(_, event)
         snapshot("logout")
     elseif event == "PLAYER_LOGIN" then
         scheduleSnapshot("login")
-        print(PREFIX .. "v" .. VERSION .. " loaded. Type /bgm for status.")
+        makeMinimapButton()
+        makePanel()
+        print(PREFIX .. "v" .. VERSION .. " loaded. Click the Grok minimap button or type /bgm. HUD: " .. HUD_HOTKEY .. ".")
     else
         scheduleSnapshot(event)
     end

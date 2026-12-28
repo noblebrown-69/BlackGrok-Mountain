@@ -44,6 +44,7 @@ struct AppConfig {
     std::string ahApiUrl;
     std::string armoryUrl;
     std::string warcraftlogsUrl;
+    std::string hudHotkey;     // show/hide hotkey, default Ctrl+Shift+G
     std::vector<std::string> warnings;
 };
 

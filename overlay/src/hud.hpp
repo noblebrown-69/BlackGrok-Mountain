@@ -1,0 +1,22 @@
+#pragma once
+// The HUD: a borderless, always-on-top, semi-transparent Dear ImGui window.
+
+#include <filesystem>
+#include <string>
+
+namespace bgm {
+
+struct HudOptions {
+    std::string wowRoot;       // explicit WoW root (may be empty)
+    std::string configPath;    // explicit config file (may be empty)
+    std::filesystem::path exeDir;
+    bool demoState = false;    // show built-in sample context and a sample Q&A
+    double exitAfterSeconds = 0.0;  // 0 = run until closed
+    int windowX = -1;          // -1 = centered
+    int windowY = -1;
+};
+
+// Runs the HUD until the user closes it. Returns a process exit code.
+int runHud(const HudOptions& opts);
+
+}  // namespace bgm

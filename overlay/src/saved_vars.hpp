@@ -1,0 +1,69 @@
+#pragma once
+// Reader for the companion addon's SavedVariables file:
+//   WTF/Account/<account>/SavedVariables/BlackGrokMountain.lua
+//
+// Parses the subset of Lua that the game writes (tables, strings, numbers,
+// booleans, nil) with a small bounded recursive-descent parser. No Lua
+// interpreter is embedded, and nothing is ever written back.
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace bgm {
+
+struct Quest {
+    std::string title;
+    long long questID = 0;
+    int level = 0;
+    bool complete = false;
+};
+
+struct Snapshot {
+    bool valid = false;          // a BlackGrokMountainDB table was found
+    std::string addonVersion;
+    std::string reason;          // what triggered the snapshot (login, logout, ...)
+    long long updated = 0;       // game time() of the snapshot
+
+    std::string name;
+    std::string realm;
+    std::string klass;           // localized class name
+    std::string classFile;
+    std::string faction;
+    int level = 0;
+
+    std::string zone;
+    std::string subzone;
+    std::string mapName;
+    long long mapID = 0;
+    bool hasCoords = false;
+    double x = 0.0;
+    double y = 0.0;
+
+    std::vector<Quest> quests;
+
+    bool hasBags = false;
+    int bagSlots = 0;
+    int bagUsed = 0;
+    long long money = 0;         // copper
+    int gearCount = 0;
+};
+
+struct SnapshotResult {
+    bool ok = false;
+    Snapshot snapshot;
+    std::string error;
+};
+
+// Parses SavedVariables text. Never throws; on malformed input it returns
+// whatever was read before the error, with ok = false.
+SnapshotResult parseSavedVariables(const std::string& text);
+
+// Reads and parses a file (bounded to a few MiB).
+SnapshotResult loadSavedVariables(const std::filesystem::path& file);
+
+// "12g 34s 56c"
+std::string formatMoney(long long copper);
+
+}  // namespace bgm

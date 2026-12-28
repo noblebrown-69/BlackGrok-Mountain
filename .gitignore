@@ -44,3 +44,6 @@ bgm.conf
 ._*
 Thumbs.db
 desktop.ini
+
+# Local bot configuration (copy from config.example.ini)
+config.ini

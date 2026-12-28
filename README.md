@@ -12,10 +12,28 @@ and look things up on Wowhead, the Armory, combat logs, and the Auction House.
 Ships as a single **Linux AppImage** and a single **portable Windows `.exe`**,
 built from the same C++20 source.
 
-> **Status: early scaffold (v0.1.0).** The overlay currently builds and runs as a
-> command-line starter with `--version` and `--self-test`. The window, capture,
-> and bot routing are designed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-> and not yet implemented.
+> **Status: Milestone 1 (v0.2.0).** The overlay opens a borderless,
+> always-on-top, semi-transparent HUD with a bot picker, an opacity control, a
+> collapse toggle, a live context strip fed by the addon's `SavedVariables` and
+> the combat log, and a chat pane that sends questions to the chosen bot on a
+> background thread. Screen capture, the global hotkey, and Wowhead / Armory /
+> Auction House lookups come in later milestones
+> (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+
+## The HUD
+
+- **Header bar:** title, **bot picker** (from `config.ini`), opacity button
+  (slider from 35% to 100%), collapse/expand, and close. Drag the window by any
+  empty part of the header; resize it from any edge or corner.
+- **Live context strip:** character name, level and class, location, and active
+  quest count from the latest addon snapshot, plus combat-log status
+  (**live**, **idle**, or **no combat log**). The chevron expands the quest log
+  and recent combat events.
+- **Chat pane:** scrollable history of your questions and the bot's answers,
+  with an input box at the bottom. Press **Enter** or click **Send**.
+
+With no configuration, the picker offers **Demo / Offline**, which answers from
+your local game context, so a fresh clone can try the HUD right away.
 
 ## Safety boundary
 
@@ -37,10 +55,10 @@ third-party tools:
 
 Two parts work together:
 
-1. **Overlay** (`overlay/`): a portable C++20 desktop app (SDL3 + Dear ImGui,
-   planned) with a borderless, always-on-top, semi-transparent window, a hotkey
-   to ask a question, and a bot picker. It tails the combat log, reads the
-   addon's `SavedVariables`, and routes questions to the chosen bot.
+1. **Overlay** (`overlay/`): a portable C++20 desktop app (SDL2 + Dear ImGui,
+   OpenGL 3) with a borderless, always-on-top, semi-transparent window and a bot
+   picker. It tails the combat log, reads the addon's `SavedVariables`, and
+   routes questions to the chosen bot.
 2. **Companion addon** (`addon/BlackGrokMountain/`): a tiny Lua addon for
    WoW Forever (`## Interface: 16001`) that snapshots your character, zone,
    quests, bags, and gear into `SavedVariables/BlackGrokMountain.lua` on login,
@@ -51,7 +69,15 @@ BlackGrok-Mountain/
 ├── addon/BlackGrokMountain/   Companion Lua addon (cross-platform, copy into AddOns)
 ├── overlay/                   C++20 overlay app (Linux + Windows)
 │   ├── CMakeLists.txt
-│   └── src/main.cpp
+│   └── src/
+│       ├── main.cpp           Command line, --version, --self-test
+│       ├── hud.{hpp,cpp}      SDL2 + Dear ImGui HUD
+│       ├── saved_vars.{hpp,cpp}  Addon SavedVariables reader
+│       ├── combat_log.{hpp,cpp}  Combat-log tailer (append, truncation, rotation)
+│       ├── bot_router.{hpp,cpp}  config.ini profiles, context block, worker thread
+│       ├── http_client.{hpp,cpp} libcurl on Linux, WinHTTP on Windows
+│       └── wow_paths.{hpp,cpp}   WoW Forever folder discovery
+├── config.example.ini         Sample configuration with several bot profiles
 ├── docs/ARCHITECTURE.md       v1 design and milestones
 ├── LICENSE
 └── README.md
@@ -59,25 +85,39 @@ BlackGrok-Mountain/
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
-## Quick start
+## Dependencies
 
-### Prerequisites
+| Dependency | Linux | Windows |
+| --- | --- | --- |
+| SDL2 | `libsdl2-dev` (system package), otherwise built from source by CMake | built from source by CMake, or vcpkg `sdl2` |
+| Dear ImGui 1.91.9b | downloaded by CMake at configure time | downloaded by CMake at configure time |
+| OpenGL | `libgl-dev` (Mesa or vendor driver) | `opengl32` (ships with Windows) |
+| HTTP | `libcurl4-openssl-dev` | WinHTTP (ships with Windows, no extra DLLs) |
+| Threads | pthreads | Win32 threads |
 
-- CMake 3.20 or newer
-- A C++20 compiler: GCC 11+, Clang 14+, or MSVC 2022
+CMake 3.20+ and a C++20 compiler (GCC 11+, Clang 14+, or MSVC 2022) are
+required. The first configure needs internet access to download Dear ImGui
+(and SDL2 if it is not installed).
+
+## Build
 
 ### Linux
 
 ```sh
+sudo apt install build-essential cmake libsdl2-dev libgl-dev libcurl4-openssl-dev
+
 git clone https://github.com/noblebrown-69/BlackGrok-Mountain.git
 cd BlackGrok-Mountain
 cmake -S overlay -B /tmp/bgm-build -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/bgm-build
+cmake --build /tmp/bgm-build -j
 /tmp/bgm-build/blackgrok-mountain --version
 /tmp/bgm-build/blackgrok-mountain --self-test
+/tmp/bgm-build/blackgrok-mountain
 ```
 
 ### Windows
+
+From a "x64 Native Tools Command Prompt for VS 2022":
 
 ```bat
 git clone https://github.com/noblebrown-69/BlackGrok-Mountain.git
@@ -86,19 +126,57 @@ cmake -S overlay -B build
 cmake --build build --config Release
 build\Release\blackgrok-mountain.exe --version
 build\Release\blackgrok-mountain.exe --self-test
+build\Release\blackgrok-mountain.exe
 ```
 
-### Overlay options
+SDL2 is downloaded and built statically if it is not found, so no SDL2 install
+is needed. To use vcpkg instead:
+`vcpkg install sdl2:x64-windows-static` and add
+`-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
+Pass `-DBGM_FETCH_SDL2=ON` to always build SDL2 from source.
+
+## Configuration
+
+```sh
+cp config.example.ini config.ini     # then edit it
+```
+
+The overlay looks for a config file in this order: `--config <file>`,
+`BGM_CONFIG`, `./config.ini`, `config.ini` next to the executable, then the
+per-user folder (`~/.config/blackgrok-mountain/config.ini` on Linux,
+`%APPDATA%\BlackGrokMountain\config.ini` on Windows).
+
+Each bot is a `[bot.<id>]` section:
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Display name in the bot picker. |
+| `kind` | `openai` (any OpenAI-compatible `/chat/completions` endpoint), `webhook` (JSON webhook, e.g. a Grok Bot routine), or `demo`. |
+| `url` | Endpoint URL. |
+| `model` | Model name for `openai` endpoints. |
+| `api_key_env` | Name of an environment variable holding the key. Keys are never stored in the file or the repository. |
+| `auth_header` | Optional header name for the key (default `Authorization: Bearer <key>`). |
+| `timeout` | Request timeout in seconds (default 60). |
+
+Global keys: `opacity`, `active_bot`, `wow_root`.
+
+Every question carries a compact context block: character, level, class, zone,
+coordinates, active quests, and recent combat events.
+
+## Overlay options
 
 | Option | Meaning |
 | --- | --- |
 | `--version` | Print the version and exit. |
-| `--self-test` | Check config parsing and combat-log discovery, then exit. |
+| `--self-test` | Test config parsing, SavedVariables parsing, combat-log tailing, the context builder, and WoW folder discovery, then exit. |
 | `--wow-root <dir>` | WoW install folder to search (overrides `BGM_WOW_ROOT`). |
 | `--config <file>` | Config file to load (overrides `BGM_CONFIG`). |
+| `--demo-state` | Show built-in sample character, quests, combat log, and a sample Q&A. |
+| `--exit-after <sec>` | Close the HUD after this many seconds (for automated checks). |
+| `--window-pos <x,y>` | Initial window position. |
 | `--help` | Show usage. |
 
-### Install the addon
+## Install the addon
 
 Copy the `addon/BlackGrokMountain` folder into your WoW Forever AddOns folder:
 
@@ -108,6 +186,8 @@ Copy the `addon/BlackGrokMountain` folder into your WoW Forever AddOns folder:
 
 Enable it on the character screen, then type `/bgm` in game for status,
 `/bgm snapshot` to record a fresh snapshot, or `/bgm help`.
+
+For live combat context, turn on combat logging in game with `/combatlog`.
 
 ## Collaboration workflow
 

@@ -1,0 +1,554 @@
+#include "bot_router.hpp"
+
+#include "http_client.hpp"
+#include "wow_paths.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <string_view>
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+namespace bgm {
+
+namespace {
+
+std::string trim(std::string_view s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return std::string(s.substr(first, last - first + 1));
+}
+
+std::string lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string jsonEscape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof buf, "\\u%04x", c);
+                    o += buf;
+                } else {
+                    o += static_cast<char>(c);
+                }
+        }
+    }
+    return o;
+}
+
+void appendUtf8(std::string& out, unsigned cp) {
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+// Minimal JSON scanner: finds string values for given keys, in document order.
+struct JsonStringHit {
+    std::string key;
+    std::string value;
+    int depth;
+};
+
+class JsonScan {
+public:
+    explicit JsonScan(const std::string& s) : s_(s) {}
+
+    std::vector<JsonStringHit> strings() {
+        std::vector<JsonStringHit> hits;
+        scan(hits);
+        return hits;
+    }
+
+private:
+    const std::string& s_;
+    std::size_t i_ = 0;
+
+    void ws() {
+        while (i_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[i_]))) ++i_;
+    }
+
+    bool parseString(std::string& out) {
+        if (i_ >= s_.size() || s_[i_] != '"') return false;
+        ++i_;
+        out.clear();
+        while (i_ < s_.size()) {
+            char c = s_[i_++];
+            if (c == '"') return true;
+            if (c != '\\') { out += c; continue; }
+            if (i_ >= s_.size()) return false;
+            c = s_[i_++];
+            switch (c) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case 'u': {
+                    if (i_ + 4 > s_.size()) return false;
+                    unsigned cp = static_cast<unsigned>(std::strtoul(s_.substr(i_, 4).c_str(), nullptr, 16));
+                    i_ += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && i_ + 6 <= s_.size() && s_[i_] == '\\' && s_[i_ + 1] == 'u') {
+                        const unsigned lo = static_cast<unsigned>(std::strtoul(s_.substr(i_ + 2, 4).c_str(), nullptr, 16));
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            i_ += 6;
+                        }
+                    }
+                    appendUtf8(out, cp);
+                    break;
+                }
+                default: out += c;
+            }
+        }
+        return false;
+    }
+
+    // Walks the document. When a string is followed by ':', it is a key; the
+    // value that follows, if a string, is recorded with that key.
+    void scan(std::vector<JsonStringHit>& hits) {
+        int depth = 0;
+        while (i_ < s_.size()) {
+            ws();
+            if (i_ >= s_.size()) return;
+            const char c = s_[i_];
+            if (c == '{' || c == '[') { ++depth; ++i_; continue; }
+            if (c == '}' || c == ']') { --depth; ++i_; continue; }
+            if (c == '"') {
+                std::string str;
+                if (!parseString(str)) return;
+                ws();
+                if (i_ < s_.size() && s_[i_] == ':') {
+                    ++i_;
+                    ws();
+                    if (i_ < s_.size() && s_[i_] == '"') {
+                        std::string val;
+                        if (!parseString(val)) return;
+                        hits.push_back({str, val, depth});
+                    }
+                    // non-string values (objects, arrays) are walked normally
+                }
+                continue;
+            }
+            ++i_;
+        }
+    }
+};
+
+}  // namespace
+
+bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error) {
+    std::istringstream in(text);
+    std::string line;
+    int lineno = 0;
+    BotProfile* section = nullptr;
+    while (std::getline(in, line)) {
+        ++lineno;
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+        const std::string where = "line " + std::to_string(lineno) + ": ";
+
+        if (t[0] == '[') {
+            if (t.back() != ']') { error = where + "unterminated section"; return false; }
+            const std::string name = trim(t.substr(1, t.size() - 2));
+            section = nullptr;
+            if (name.rfind("bot.", 0) == 0 && name.size() > 4) {
+                const std::string id = name.substr(4);
+                auto it = std::find_if(out.bots.begin(), out.bots.end(),
+                                       [&](const BotProfile& b) { return b.id == id; });
+                if (it == out.bots.end()) {
+                    BotProfile b;
+                    b.id = id;
+                    b.name = id;
+                    b.kind = BotKind::OpenAI;
+                    out.bots.push_back(b);
+                    section = &out.bots.back();
+                } else {
+                    section = &*it;
+                }
+            } else if (name != "overlay" && name != "general") {
+                out.warnings.push_back(where + "unknown section [" + name + "] ignored");
+            }
+            continue;
+        }
+
+        const auto eq = t.find('=');
+        if (eq == std::string::npos || trim(t.substr(0, eq)).empty()) {
+            error = where + "expected key = value";
+            return false;
+        }
+        const std::string key = lower(trim(t.substr(0, eq)));
+        std::string value = trim(t.substr(eq + 1));
+        if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') ||
+                                  (value.front() == '\'' && value.back() == '\'')))
+            value = value.substr(1, value.size() - 2);
+
+        if (section) {
+            if (key == "name") section->name = value;
+            else if (key == "kind" || key == "type") {
+                const std::string k = lower(value);
+                if (k == "demo" || k == "offline") section->kind = BotKind::Demo;
+                else if (k == "openai" || k == "openai-compatible" || k == "local") section->kind = BotKind::OpenAI;
+                else if (k == "webhook") section->kind = BotKind::Webhook;
+                else out.warnings.push_back(where + "unknown bot kind '" + value + "'");
+            }
+            else if (key == "url" || key == "endpoint") section->url = value;
+            else if (key == "model") section->model = value;
+            else if (key == "api_key_env") section->apiKeyEnv = value;
+            else if (key == "api_key") out.warnings.push_back(where + "api_key ignored; use api_key_env so keys never sit in a file");
+            else if (key == "auth_header") section->authHeader = value;
+            else if (key == "timeout") section->timeoutSeconds = std::max(1, std::atoi(value.c_str()));
+            else out.warnings.push_back(where + "unknown bot key '" + key + "' ignored");
+            continue;
+        }
+
+        if (key == "opacity") {
+            const float o = std::strtof(value.c_str(), nullptr);
+            if (o > 0.0f) out.opacity = std::clamp(o > 1.0f ? o / 100.0f : o, 0.35f, 1.0f);
+        } else if (key == "active_bot" || key == "bot") {
+            out.activeBot = value;
+        } else if (key == "wow_root") {
+            out.wowRoot = value;
+        } else {
+            out.warnings.push_back(where + "unknown key '" + key + "' ignored");
+        }
+    }
+    return true;
+}
+
+bool loadAppConfig(const std::filesystem::path& file, AppConfig& out, std::string& error) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) { error = "cannot open config file"; return false; }
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return parseAppConfig(ss.str(), out, error);
+}
+
+std::filesystem::path findConfigFile(const std::string& explicitPath,
+                                     const std::filesystem::path& exeDir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> candidates;
+    if (!explicitPath.empty()) return explicitPath;
+    if (auto env = envOrEmpty("BGM_CONFIG"); !env.empty()) return env;
+    candidates.push_back(fs::current_path(ec) / "config.ini");
+    if (!exeDir.empty()) candidates.push_back(exeDir / "config.ini");
+#ifdef _WIN32
+    if (auto appdata = envOrEmpty("APPDATA"); !appdata.empty())
+        candidates.push_back(fs::path(appdata) / "BlackGrokMountain" / "config.ini");
+#else
+    if (auto xdg = envOrEmpty("XDG_CONFIG_HOME"); !xdg.empty())
+        candidates.push_back(fs::path(xdg) / "blackgrok-mountain" / "config.ini");
+    else if (auto home = envOrEmpty("HOME"); !home.empty())
+        candidates.push_back(fs::path(home) / ".config" / "blackgrok-mountain" / "config.ini");
+#endif
+    for (const auto& c : candidates)
+        if (fs::is_regular_file(c, ec)) return c;
+    return {};
+}
+
+void finalizeConfig(AppConfig& cfg) {
+    const bool haveDemo = std::any_of(cfg.bots.begin(), cfg.bots.end(),
+                                      [](const BotProfile& b) { return b.kind == BotKind::Demo; });
+    if (!haveDemo) {
+        BotProfile demo;
+        demo.id = "demo";
+        demo.name = "Demo / Offline";
+        demo.kind = BotKind::Demo;
+        cfg.bots.insert(cfg.bots.begin(), demo);
+    }
+    auto byId = [&](const std::string& id) {
+        return std::find_if(cfg.bots.begin(), cfg.bots.end(), [&](const BotProfile& b) {
+            return b.id == id || lower(b.name) == lower(id);
+        });
+    };
+    if (cfg.activeBot.empty() || byId(cfg.activeBot) == cfg.bots.end()) {
+        // Prefer the first configured live bot, otherwise demo.
+        auto live = std::find_if(cfg.bots.begin(), cfg.bots.end(),
+                                 [](const BotProfile& b) { return b.kind != BotKind::Demo; });
+        cfg.activeBot = (cfg.activeBot.empty() && live != cfg.bots.end()) ? live->id
+                        : std::find_if(cfg.bots.begin(), cfg.bots.end(),
+                                       [](const BotProfile& b) { return b.kind == BotKind::Demo; })->id;
+    } else {
+        cfg.activeBot = byId(cfg.activeBot)->id;
+    }
+}
+
+std::string buildContextBlock(const GameContext& ctx) {
+    std::ostringstream o;
+    o << "[WoW Forever context]\n";
+    if (ctx.hasSnapshot && ctx.snapshot.valid) {
+        const Snapshot& s = ctx.snapshot;
+        o << "Character: " << (s.name.empty() ? "?" : s.name);
+        if (!s.realm.empty()) o << "-" << s.realm;
+        o << ", level " << s.level << " " << s.klass;
+        if (!s.faction.empty()) o << " (" << s.faction << ")";
+        o << "\n";
+        o << "Zone: " << (s.zone.empty() ? "?" : s.zone);
+        if (!s.subzone.empty() && s.subzone != s.zone) o << " / " << s.subzone;
+        if (s.hasCoords) {
+            char buf[64];
+            std::snprintf(buf, sizeof buf, " at %.1f, %.1f", s.x, s.y);
+            o << buf;
+        }
+        o << "\n";
+        o << "Active quests (" << s.quests.size() << "):\n";
+        for (const auto& q : s.quests) {
+            o << "- " << q.title;
+            if (q.level) o << " [L" << q.level << "]";
+            if (q.complete) o << " (complete)";
+            o << "\n";
+        }
+        if (s.hasBags) {
+            o << "Bags: " << s.bagUsed << "/" << s.bagSlots << " slots used, money "
+              << formatMoney(s.money) << "\n";
+        }
+        if (!ctx.snapshotAge.empty()) o << "Snapshot age: " << ctx.snapshotAge << "\n";
+    } else {
+        o << "Character: no addon snapshot found (install the companion addon and /reload)\n";
+    }
+    if (!ctx.logZone.empty()) o << "Combat-log zone: " << ctx.logZone << "\n";
+    if (ctx.recentCombat.empty()) {
+        o << "Recent combat: none" << (ctx.logFound ? "" : " (no combat log; /combatlog enables it)") << "\n";
+    } else {
+        o << "Recent combat (oldest first):\n";
+        const std::size_t n = ctx.recentCombat.size();
+        const std::size_t start = n > 12 ? n - 12 : 0;
+        for (std::size_t i = start; i < n; ++i) {
+            const auto& e = ctx.recentCombat[i];
+            o << "- " << e.time << " " << e.event;
+            if (!e.source.empty()) o << " " << e.source;
+            if (!e.dest.empty() && e.dest != e.source) o << " -> " << e.dest;
+            o << "\n";
+        }
+    }
+    return o.str();
+}
+
+static const char* kSystemPrompt =
+    "You are a helpful companion for World of Warcraft: Forever. Answer briefly and "
+    "clearly, using the player's context below. You may suggest targets, locations, "
+    "or a /target macro, but the player always acts. If you are unsure, say so.";
+
+std::string buildRequestBody(const BotProfile& bot, const std::string& question,
+                             const std::string& contextBlock) {
+    std::string o;
+    if (bot.kind == BotKind::Webhook) {
+        o += "{\"source\":\"blackgrok-mountain\",";
+        o += "\"bot\":\"" + jsonEscape(bot.name) + "\",";
+        o += "\"question\":\"" + jsonEscape(question) + "\",";
+        o += "\"context\":\"" + jsonEscape(contextBlock) + "\",";
+        o += "\"text\":\"" + jsonEscape(std::string(kSystemPrompt) + "\n\n" + contextBlock + "\nQuestion: " + question) + "\"}";
+        return o;
+    }
+    o += "{";
+    if (!bot.model.empty()) o += "\"model\":\"" + jsonEscape(bot.model) + "\",";
+    o += "\"messages\":[";
+    o += "{\"role\":\"system\",\"content\":\"" + jsonEscape(std::string(kSystemPrompt) + "\n\n" + contextBlock) + "\"},";
+    o += "{\"role\":\"user\",\"content\":\"" + jsonEscape(question) + "\"}";
+    o += "],\"stream\":false}";
+    return o;
+}
+
+std::string extractAnswer(const std::string& body) {
+    const std::string t = trim(body);
+    if (t.empty()) return {};
+    if (t.front() != '{' && t.front() != '[') return t;  // plain text reply
+    const auto hits = JsonScan(t).strings();
+
+    // OpenAI shape: choices[0].message.content
+    for (const auto& h : hits)
+        if (h.key == "content" && !h.value.empty()) return trim(h.value);
+    for (const char* key : {"answer", "reply", "response", "output", "text", "message", "result"})
+        for (const auto& h : hits)
+            if (h.key == key && !h.value.empty()) return trim(h.value);
+    // Error shape: {"error": {"message": ...}} is caught by "message" above.
+    for (const auto& h : hits)
+        if (h.key == "error" && !h.value.empty()) return "Error: " + trim(h.value);
+    return {};
+}
+
+std::string demoAnswer(const std::string& question, const GameContext& ctx) {
+    const std::string q = lower(question);
+    const Snapshot& s = ctx.snapshot;
+    const bool have = ctx.hasSnapshot && s.valid;
+    std::ostringstream o;
+
+    auto questList = [&] {
+        if (!have || s.quests.empty()) return std::string("no active quests in the latest snapshot");
+        std::string r;
+        for (const auto& quest : s.quests) {
+            r += "\n  - " + quest.title + (quest.complete ? " (complete)" : "");
+        }
+        return r;
+    };
+
+    if (q.find("mankrik") != std::string::npos) {
+        o << "Mankrik's wife, Olgra, is in the Barrens. Mankrik waits at the Crossroads "
+             "(around 52, 31) and asks you to find her. Her body lies among the quilboar in "
+             "the south-east of the Barrens, near the Forgotten Pools (around 49, 55). "
+             "Loot her remains and bring them back to Mankrik.";
+    } else if (q.find("quest") != std::string::npos) {
+        o << "Your quest log:" << questList();
+        if (have) o << "\nYou are in " << (s.zone.empty() ? "an unknown zone" : s.zone)
+                    << ". Ask me about any one of these by name.";
+    } else if (q.find("where am i") != std::string::npos || q.find("zone") != std::string::npos ||
+               q.find("location") != std::string::npos) {
+        if (have) {
+            o << "You are in " << (s.zone.empty() ? "an unknown zone" : s.zone);
+            if (!s.subzone.empty() && s.subzone != s.zone) o << " (" << s.subzone << ")";
+            if (s.hasCoords) {
+                char buf[64];
+                std::snprintf(buf, sizeof buf, " at %.1f, %.1f", s.x, s.y);
+                o << buf;
+            }
+            o << ".";
+        } else {
+            o << "I don't have a snapshot yet. Install the companion addon and type /reload in game.";
+        }
+    } else if (q.find("who am i") != std::string::npos || q.find("character") != std::string::npos ||
+               q.find("level") != std::string::npos) {
+        if (have) o << "You are " << s.name << ", a level " << s.level << " " << s.klass << ".";
+        else o << "No character snapshot found yet.";
+    } else if (q.find("combat") != std::string::npos || q.find("fight") != std::string::npos) {
+        if (ctx.recentCombat.empty()) o << "No recent combat events" << (ctx.logFound ? "." : " (combat logging looks off; /combatlog turns it on).");
+        else {
+            o << "Recent combat:";
+            const std::size_t n = ctx.recentCombat.size();
+            for (std::size_t i = n > 5 ? n - 5 : 0; i < n; ++i)
+                o << "\n  - " << ctx.recentCombat[i].time << " " << ctx.recentCombat[i].event
+                  << (ctx.recentCombat[i].dest.empty() ? "" : " " + ctx.recentCombat[i].dest);
+        }
+    } else if (q.find("auction") != std::string::npos || q.find(" ah") != std::string::npos ||
+               q.rfind("ah", 0) == 0 || q.find("price") != std::string::npos) {
+        o << "Auction House lookups are planned for a later milestone. For now, check your "
+             "Auctionator scan in game; live AH data will be wired in with the lookup clients.";
+    } else {
+        o << "Demo / Offline mode: I'm answering from your local game context only.";
+        if (have) o << " You are " << s.name << ", level " << s.level << " " << s.klass
+                    << ", in " << s.zone << ".";
+        o << "\nActive quests:" << questList();
+        o << "\nPick a configured bot in the header to get live answers.";
+    }
+    return o.str();
+}
+
+// ---- BotWorker -------------------------------------------------------------
+
+BotWorker::BotWorker() : thread_([this] { run(); }) {}
+
+BotWorker::~BotWorker() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+}
+
+std::uint64_t BotWorker::ask(const BotProfile& bot, const std::string& question, const GameContext& ctx) {
+    std::uint64_t id;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        id = nextId_++;
+        jobs_.push_back(Job{id, bot, question, buildContextBlock(ctx), ctx});
+    }
+    cv_.notify_one();
+    return id;
+}
+
+void BotWorker::collect(std::vector<BotReply>& out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    out.insert(out.end(), done_.begin(), done_.end());
+    done_.clear();
+}
+
+bool BotWorker::busy() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return working_ || !jobs_.empty();
+}
+
+void BotWorker::run() {
+    for (;;) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return stop_ || !jobs_.empty(); });
+            if (stop_) return;
+            job = std::move(jobs_.front());
+            jobs_.pop_front();
+            working_ = true;
+        }
+
+        BotReply reply;
+        reply.id = job.id;
+        if (job.bot.kind == BotKind::Demo) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));  // visible "thinking" beat
+            reply.ok = true;
+            reply.text = demoAnswer(job.question, job.ctx);
+        } else if (job.bot.url.empty()) {
+            reply.text = job.bot.name + " has no url in config.ini.";
+        } else {
+            HttpRequest req;
+            req.url = job.bot.url;
+            req.body = buildRequestBody(job.bot, job.question, job.contextBlock);
+            req.timeoutSeconds = job.bot.timeoutSeconds;
+            req.headers.push_back({"Content-Type", "application/json"});
+            req.headers.push_back({"Accept", "application/json"});
+            if (!job.bot.apiKeyEnv.empty()) {
+                const std::string key = envOrEmpty(job.bot.apiKeyEnv.c_str());
+                if (!key.empty()) {
+                    if (!job.bot.authHeader.empty()) req.headers.push_back({job.bot.authHeader, key});
+                    else req.headers.push_back({"Authorization", "Bearer " + key});
+                }
+            }
+            const HttpResponse res = httpRequest(req);
+            if (!res.ok) {
+                reply.text = "Could not reach " + job.bot.name + ": " + res.error;
+            } else if (res.status < 200 || res.status >= 300) {
+                std::string detail = extractAnswer(res.body);
+                if (detail.size() > 300) detail = detail.substr(0, 300) + "...";
+                reply.text = job.bot.name + " returned HTTP " + std::to_string(res.status) +
+                             (detail.empty() ? "" : ": " + detail);
+            } else {
+                reply.text = extractAnswer(res.body);
+                reply.ok = !reply.text.empty();
+                if (!reply.ok) reply.text = job.bot.name + " sent an empty or unrecognized reply.";
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            done_.push_back(std::move(reply));
+            working_ = false;
+        }
+    }
+}
+
+}  // namespace bgm

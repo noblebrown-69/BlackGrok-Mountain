@@ -1,6 +1,6 @@
 #pragma once
-// Bot router: config.ini profiles, prompt/context building, and a background
-// worker that talks to the chosen bot so the HUD never blocks.
+// Bot router: config.ini profiles, slash commands, prompt/context building,
+// and a background worker that talks to the chosen bot so the HUD never blocks.
 //
 // Profile kinds:
 //   demo     built-in offline answers (no network)
@@ -39,7 +39,20 @@ struct AppConfig {
     std::string activeBot;     // id
     float opacity = 0.90f;
     std::string wowRoot;
+    bool watchMode = true;
+    bool autoWowhead = true;
+    std::string ahApiUrl;
+    std::string armoryUrl;
+    std::string warcraftlogsUrl;
     std::vector<std::string> warnings;
+};
+
+struct LookupConfig {
+    bool autoWowhead = true;
+    std::string ahApiUrl;
+    std::string armoryUrl;
+    std::string warcraftlogsUrl;
+    std::filesystem::path foreverDir;
 };
 
 // Parses config text. Supports global "key = value" lines and [bot.<id>]
@@ -67,6 +80,19 @@ struct GameContext {
     std::string logZone;
     std::vector<CombatEvent> recentCombat;    // oldest first
 };
+
+// Parses a slash command like "/wowhead Lost in Battle". Returns true if input
+// starts with '/'. cmd is lowercased without the leading '/'.
+bool parseSlashCommand(const std::string& input, std::string& cmd, std::string& arg);
+
+// Built-in help text for slash commands.
+std::string slashHelpText();
+
+// Executes a slash command (offline for /help, /quest, /combat, /status;
+// network or local scan for /wowhead, /wh, /ah). Returns true if handled.
+bool runSlashCommand(const std::string& input, const GameContext& ctx,
+                     const LookupConfig& lookupCfg, std::string& replyOut,
+                     bool& okOut, bool allowNetwork = true);
 
 // Compact, structured context block attached to every question.
 std::string buildContextBlock(const GameContext& ctx);
@@ -96,8 +122,9 @@ public:
     BotWorker(const BotWorker&) = delete;
     BotWorker& operator=(const BotWorker&) = delete;
 
-    // Queues a question; returns its id. Never blocks on the network.
-    std::uint64_t ask(const BotProfile& bot, const std::string& question, const GameContext& ctx);
+    // Queues a question or slash command; returns its id. Never blocks.
+    std::uint64_t ask(const BotProfile& bot, const std::string& question,
+                      const GameContext& ctx, const LookupConfig& lookupCfg = {});
 
     // Moves finished replies into out. Never blocks.
     void collect(std::vector<BotReply>& out);
@@ -111,6 +138,7 @@ private:
         std::string question;
         std::string contextBlock;
         GameContext ctx;
+        LookupConfig lookupCfg;
     };
     void run();
 

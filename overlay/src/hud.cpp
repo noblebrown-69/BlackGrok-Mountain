@@ -21,6 +21,8 @@
 #include "bot_router.hpp"
 #include "combat_log.hpp"
 #include "saved_vars.hpp"
+#include "watcher.hpp"
+#include "wow_lookup.hpp"
 #include "wow_paths.hpp"
 
 namespace fs = std::filesystem;
@@ -210,11 +212,13 @@ std::string ageString(fs::file_time_type t) {
 
 // ---- Chat ----------------------------------------------------------------------
 struct ChatEntry {
-    enum class Who { User, Bot, Note } who;
+    enum class Who { User, Bot, Note, Alert } who;
     std::string speaker;
     std::string text;
     bool pending = false;
     std::uint64_t requestId = 0;
+    std::string badge;
+    std::string askPrompt;
 };
 
 // ---- App state -------------------------------------------------------------------
@@ -241,6 +245,10 @@ struct App {
     bool focusInput = true;
     bool scrollToBottom = true;
 
+    bool watchMode = true;
+    GameWatcher watcher;
+    double copiedUntil = 0.0;
+
     float opacity = 0.90f;
     bool collapsed = false;
     bool contextOpen = false;
@@ -253,9 +261,15 @@ struct App {
     int dragDX = 0, dragDY = 0;
 
     const BotProfile& bot() const { return config.bots[static_cast<std::size_t>(activeBot)]; }
+    LookupConfig lookupConfig() const {
+        return LookupConfig{config.autoWowhead, config.ahApiUrl, config.armoryUrl,
+                            config.warcraftlogsUrl, foreverDir};
+    }
 };
 
-void refreshSources(App& app, bool force) {
+GameContext currentContext(const App& app);
+
+void refreshSources(App& app, bool force, double nowSeconds) {
     std::string root = app.opts.wowRoot.empty() ? app.config.wowRoot : app.opts.wowRoot;
     const Discovery d = discover(root);
     std::error_code ec;
@@ -283,6 +297,21 @@ void refreshSources(App& app, bool force) {
         app.hasSnapshot = false;
     }
     if (app.tail) app.tail->poll();
+
+    if (app.watchMode) {
+        const std::uint64_t totalLines = app.tail ? app.tail->totalLines() : 0;
+        const auto alerts = app.watcher.update(currentContext(app), totalLines, nowSeconds);
+        for (const auto& a : alerts) {
+            ChatEntry ce;
+            ce.who = ChatEntry::Who::Alert;
+            ce.speaker = a.title;
+            ce.text = a.detail;
+            ce.badge = watchKindLabel(a.kind);
+            ce.askPrompt = a.askPrompt;
+            app.chat.push_back(std::move(ce));
+            app.scrollToBottom = true;
+        }
+    }
 }
 
 GameContext currentContext(const App& app) {
@@ -306,9 +335,15 @@ void submit(App& app, const std::string& text) {
     while (first < q.size() && std::isspace(static_cast<unsigned char>(q[first]))) ++first;
     q = q.substr(first);
     if (q.empty()) return;
-    app.chat.push_back({ChatEntry::Who::User, "You", q, false, 0});
-    const std::uint64_t id = app.worker->ask(app.bot(), q, currentContext(app));
-    app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, "", true, id});
+    app.chat.push_back({ChatEntry::Who::User, "You", q, false, 0, {}, {}});
+    const std::uint64_t id = app.worker->ask(app.bot(), q, currentContext(app), app.lookupConfig());
+    std::string cmd, arg;
+    const std::string speaker = parseSlashCommand(q, cmd, arg)
+                                    ? ((cmd == "wowhead" || cmd == "wh" || cmd == "ah" || cmd == "price")
+                                           ? "Lookup"
+                                           : "Overlay")
+                                    : app.bot().name;
+    app.chat.push_back({ChatEntry::Who::Bot, speaker, "", true, id, {}, {}});
     app.scrollToBottom = true;
 }
 
@@ -409,19 +444,47 @@ void drawHeader(App& app, ImFont* bold) {
     ImGui::Dummy(ImVec2(24, frameH));
     ImGui::SameLine(0, 6);
     ImGui::PushFont(bold);
-    ImGui::SetCursorPosY((kHeaderH - ImGui::GetTextLineHeight()) * 0.5f);
+    const float titleTextY = (kHeaderH - ImGui::GetTextLineHeight()) * 0.5f;
+    ImGui::SetCursorPosY(titleTextY);
     ImGui::TextColored(kGold, "BlackGrok");
     ImGui::SameLine(0, 5);
+    ImGui::SetCursorPosY(titleTextY);
     ImGui::TextColored(kText, "Mountain");
     ImGui::PopFont();
     (void)titleY;
 
-    // Right-aligned controls: [bot picker] [opacity] [collapse] [close]
+    // Right-aligned controls: [watch] [bot picker] [opacity] [collapse] [close]
     const float btn = frameH;
-    const float pickerW = 150.0f;
-    const float rightW = pickerW + btn * 3 + 8 * 3;
+    const float gap = 6.0f;
+    const float watchW = 68.0f;
+    const float pickerW = 130.0f;
+    const float rightW = watchW + pickerW + btn * 3 + gap * 4;
     ImGui::SameLine();
     ImGui::SetCursorPos(ImVec2(ww - kPad - rightW, (kHeaderH - frameH) * 0.5f));
+
+    {
+        const ImVec2 wpBtn = ImGui::GetCursorScreenPos();
+        const bool pressed = ImGui::InvisibleButton("##watchToggle", ImVec2(watchW, btn));
+        const bool hov = ImGui::IsItemHovered();
+        if (pressed) {
+            app.watchMode = !app.watchMode;
+            if (app.watchMode) app.watcher.reset();
+        }
+        const ImVec4 bg = app.watchMode ? rgb(0x28, 0x24, 0x1a) : kPanel;
+        dl->AddRectFilled(wpBtn, ImVec2(wpBtn.x + watchW, wpBtn.y + btn),
+                          col(hov ? kPanelHi : bg), 6.0f);
+        dl->AddRect(wpBtn, ImVec2(wpBtn.x + watchW, wpBtn.y + btn),
+                    col(app.watchMode ? kGold : kLine, app.watchMode ? 0.65f : 0.8f), 6.0f);
+        dl->AddCircleFilled(ImVec2(wpBtn.x + 11.0f, wpBtn.y + btn * 0.5f), 3.6f,
+                            col(app.watchMode ? kGreen : kMuted));
+        const float txY = wpBtn.y + (btn - ImGui::GetTextLineHeight()) * 0.5f;
+        dl->AddText(ImVec2(wpBtn.x + 20.0f, txY), col(app.watchMode ? kText : kMuted), "Watch");
+        if (hov) {
+            ImGui::SetTooltip("Proactive Watch mode (%s)\nAlerts on zone, quest, level, death, and damage spikes",
+                              app.watchMode ? "ON" : "OFF");
+        }
+    }
+    ImGui::SameLine(0, gap);
 
     ImGui::SetNextItemWidth(pickerW);
     const char* current = app.bot().name.c_str();
@@ -439,7 +502,7 @@ void drawHeader(App& app, ImFont* bold) {
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Session bot");
 
-    ImGui::SameLine(0, 8);
+    ImGui::SameLine(0, gap);
     if (iconButton("##opacity", Icon::Drop, "Opacity", app.showOpacity)) {
         // Open only on the click itself; reopening every frame would undo
         // ImGui's close-on-outside-click.
@@ -461,7 +524,7 @@ void drawHeader(App& app, ImFont* bold) {
         app.showOpacity = false;
     }
 
-    ImGui::SameLine(0, 8);
+    ImGui::SameLine(0, gap);
     if (iconButton("##collapse", app.collapsed ? Icon::ChevronDown : Icon::ChevronUp,
                    app.collapsed ? "Expand" : "Collapse")) {
         if (!app.collapsed) {
@@ -472,7 +535,7 @@ void drawHeader(App& app, ImFont* bold) {
             SDL_SetWindowSize(app.window, app.expandedW, app.expandedH);
         }
     }
-    ImGui::SameLine(0, 8);
+    ImGui::SameLine(0, gap);
     if (iconButton("##close", Icon::Close, "Close")) app.running = false;
 }
 
@@ -609,7 +672,60 @@ void drawContextDetails(App& app) {
     ImGui::PopStyleColor();
 }
 
-void drawBubble(const ChatEntry& e, float maxWidth) {
+std::string firstHttpUrl(const std::string& s) {
+    const auto pos = s.find("https://");
+    if (pos == std::string::npos) return {};
+    std::size_t end = pos;
+    while (end < s.size() && !std::isspace(static_cast<unsigned char>(s[end])) &&
+           s[end] != ')' && s[end] != ']' && s[end] != '"' && s[end] != '<') {
+        ++end;
+    }
+    return s.substr(pos, end - pos);
+}
+
+void drawAlertCard(const ChatEntry& e, int idx, float rowW, std::string& pendingAsk) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float askW = 68.0f;
+    const float textW = std::max(80.0f, rowW - askW - 32.0f);
+
+    const std::string headline = (e.badge.empty() ? std::string() : ("[" + e.badge + "] ")) + e.speaker;
+    const ImVec2 hSz = ImGui::CalcTextSize(headline.c_str(), nullptr, false, textW);
+    const ImVec2 dSz = e.text.empty() ? ImVec2(0, 0)
+                                      : ImGui::CalcTextSize(e.text.c_str(), nullptr, false, textW);
+    const float cardH = std::max(44.0f, hSz.y + (e.text.empty() ? 0.0f : dSz.y + 3.0f) + 16.0f);
+
+    dl->AddRectFilled(p, ImVec2(p.x + rowW, p.y + cardH), col(rgb(0x22, 0x1b, 0x15), 0.92f), 8.0f);
+    dl->AddRect(p, ImVec2(p.x + rowW, p.y + cardH), col(kGold, 0.45f), 8.0f);
+    dl->AddRectFilled(ImVec2(p.x, p.y + 4.0f), ImVec2(p.x + 3.5f, p.y + cardH - 4.0f), col(kEmber, 0.95f), 2.0f);
+
+    ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f, p.y + 8.0f));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + textW);
+    ImGui::TextColored(kGold, "%s", headline.c_str());
+    if (!e.text.empty()) {
+        ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f, p.y + 8.0f + hSz.y + 3.0f));
+        ImGui::TextColored(kMuted, "%s", e.text.c_str());
+    }
+    ImGui::PopTextWrapPos();
+
+    if (!e.askPrompt.empty()) {
+        const float btnH = ImGui::GetFrameHeight();
+        ImGui::SetCursorScreenPos(ImVec2(p.x + rowW - askW - 8.0f, p.y + (cardH - btnH) * 0.5f));
+        ImGui::PushID(idx);
+        ImGui::PushStyleColor(ImGuiCol_Button, rgb(0x4b, 0x32, 0x19));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(0x64, 0x42, 0x20));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(0x7c, 0x50, 0x24));
+        ImGui::PushStyleColor(ImGuiCol_Text, kGold);
+        if (ImGui::Button("Ask Bot", ImVec2(askW, 0))) pendingAsk = e.askPrompt;
+        ImGui::PopStyleColor(4);
+        ImGui::PopID();
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + cardH));
+    ImGui::Dummy(ImVec2(rowW, 0));
+}
+
+void drawBubble(const ChatEntry& e, int idx, float maxWidth, double nowSeconds, double& copiedUntil) {
     const bool user = e.who == ChatEntry::Who::User;
     const float wrap = maxWidth - 24.0f;
     const char* text = e.pending ? "thinking..." : e.text.c_str();
@@ -619,7 +735,9 @@ void drawBubble(const ChatEntry& e, float maxWidth) {
     ImGui::PopTextWrapPos();
     const float bubbleW = std::min(maxWidth, textSize.x + 24.0f);
     const float lineH = ImGui::GetTextLineHeight();
-    const float bubbleH = textSize.y + 16.0f;
+    const std::string url = (!user && !e.pending) ? firstHttpUrl(e.text) : std::string();
+    const float extraH = url.empty() ? 0.0f : (ImGui::GetFrameHeight() + 4.0f);
+    const float bubbleH = textSize.y + 16.0f + extraH;
 
     const float startX = ImGui::GetCursorPosX();
     const float rowW = ImGui::GetContentRegionAvail().x;
@@ -637,12 +755,27 @@ void drawBubble(const ChatEntry& e, float maxWidth) {
     ImGui::TextColored(e.pending ? kMuted : kText, "%s", text);
     ImGui::PopTextWrapPos();
 
+    if (!url.empty()) {
+        ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f, p.y + 10.0f + textSize.y));
+        ImGui::PushID(idx);
+        ImGui::PushStyleColor(ImGuiCol_Button, rgb(0x2c, 0x23, 0x1b));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(0x41, 0x31, 0x22));
+        ImGui::PushStyleColor(ImGuiCol_Text, kGold);
+        if (ImGui::SmallButton("Copy URL")) {
+            SDL_SetClipboardText(url.c_str());
+            copiedUntil = nowSeconds + 2.0;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", url.c_str());
+        ImGui::PopStyleColor(3);
+        ImGui::PopID();
+    }
+
     ImGui::SetCursorScreenPos(ImVec2(startX, p.y + bubbleH));
     ImGui::Dummy(ImVec2(rowW, 0));
     (void)lineH;
 }
 
-void drawChat(App& app, float bottomReserve) {
+void drawChat(App& app, float bottomReserve, double nowSeconds) {
     const float ww = ImGui::GetWindowWidth();
     const float availH = ImGui::GetWindowHeight() - ImGui::GetCursorPosY() - bottomReserve;
     ImGui::SetCursorPosX(kPad);
@@ -650,20 +783,28 @@ void drawChat(App& app, float bottomReserve) {
     ImGui::BeginChild("##chat", ImVec2(ww - kPad * 2, std::max(40.0f, availH)), ImGuiChildFlags_None,
                       ImGuiWindowFlags_AlwaysUseWindowPadding);
 
-    const float maxWidth = std::min(ImGui::GetContentRegionAvail().x * 0.86f, 520.0f);
-    std::string lastSpeaker;
-    for (const auto& e : app.chat) {
-        const bool user = e.who == ChatEntry::Who::User;
-        if (e.speaker != lastSpeaker || true) {
-            const float labelW = ImGui::CalcTextSize(e.speaker.c_str()).x;
-            if (user) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - labelW - 6);
-            else ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6);
-            ImGui::TextColored(user ? kMuted : kGold, "%s", e.speaker.c_str());
-            lastSpeaker = e.speaker;
+    const float rowAvail = ImGui::GetContentRegionAvail().x;
+    const float maxWidth = std::min(rowAvail * 0.86f, 520.0f);
+    std::string pendingAsk;
+    for (std::size_t i = 0; i < app.chat.size(); ++i) {
+        const auto& e = app.chat[i];
+        if (e.who == ChatEntry::Who::Alert) {
+            drawAlertCard(e, static_cast<int>(i), rowAvail - 4.0f, pendingAsk);
+            ImGui::Dummy(ImVec2(0, 5));
+            continue;
         }
-        drawBubble(e, maxWidth);
+        const bool user = e.who == ChatEntry::Who::User;
+        const float labelW = ImGui::CalcTextSize(e.speaker.c_str()).x;
+        if (user) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - labelW - 6);
+        else ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6);
+        ImGui::TextColored(user ? kMuted : kGold, "%s", e.speaker.c_str());
+        drawBubble(e, static_cast<int>(i), maxWidth, nowSeconds, app.copiedUntil);
         ImGui::Dummy(ImVec2(0, 4));
     }
+    if (nowSeconds < app.copiedUntil) {
+        ImGui::TextColored(kGreen, "  Copied URL to clipboard.");
+    }
+    if (!pendingAsk.empty()) submit(app, pendingAsk);
     if (app.chat.empty()) {
         ImGui::Dummy(ImVec2(0, 12));
         ImGui::TextDisabled("Ask about quests, mobs, or the Auction House.");
@@ -692,7 +833,7 @@ void drawInput(App& app) {
         ImGui::SetKeyboardFocusHere();
         app.focusInput = false;
     }
-    bool send = ImGui::InputTextWithHint("##ask", "Ask about quests, mobs, AH...", app.input, sizeof app.input,
+    bool send = ImGui::InputTextWithHint("##ask", "Ask a question or /wowhead, /ah, /quest, /help...", app.input, sizeof app.input,
                                          ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine(0, 8);
     ImGui::PushStyleColor(ImGuiCol_Button, rgb(0x5a, 0x3a, 0x1c));
@@ -721,7 +862,7 @@ void drawResizeGrip(App& app) {
     }
 }
 
-void drawFrame(App& app, ImFont* bold) {
+void drawFrame(App& app, ImFont* bold, double nowSeconds) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
@@ -736,7 +877,7 @@ void drawFrame(App& app, ImFont* bold) {
         ImGui::Dummy(ImVec2(0, 2));
         drawContextDetails(app);
         const float frameH = ImGui::GetFrameHeight();
-        drawChat(app, frameH + 18.0f + 4.0f);
+        drawChat(app, frameH + 18.0f + 4.0f, nowSeconds);
         drawInput(app);
         drawResizeGrip(app);
     }
@@ -804,6 +945,7 @@ int runHud(const HudOptions& opts) {
         }
         finalizeConfig(app.config);
         app.opacity = std::clamp(app.config.opacity, 0.35f, 1.0f);
+        app.watchMode = app.config.watchMode;
         for (std::size_t i = 0; i < app.config.bots.size(); ++i)
             if (app.config.bots[i].id == app.config.activeBot) app.activeBot = static_cast<int>(i);
     }
@@ -875,18 +1017,21 @@ int runHud(const HudOptions& opts) {
     ImGui_ImplOpenGL3_Init("#version 130");
 
     app.worker = std::make_unique<BotWorker>();
-    refreshSources(app, true);
+    refreshSources(app, true, 0.0);
 
     if (opts.demoState) {
-        app.chat.push_back({ChatEntry::Who::User, "You", "Hey, where's Mankrik's wife?", false, 0});
-        app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, demoAnswer("Hey, where's Mankrik's wife?", currentContext(app)), false, 0});
-        app.chat.push_back({ChatEntry::Who::User, "You", "What quests do I have?", false, 0});
-        app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, demoAnswer("What quests do I have?", currentContext(app)), false, 0});
+        app.chat.push_back({ChatEntry::Who::User, "You", "/quest", false, 0, {}, {}});
+        app.chat.push_back({ChatEntry::Who::Bot, "Overlay", formatQuestSummary(currentContext(app)), false, 0, {}, {}});
+        app.chat.push_back({ChatEntry::Who::User, "You", "Hey, where's Mankrik's wife?", false, 0, {}, {}});
+        app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, demoAnswer("Hey, where's Mankrik's wife?", currentContext(app)), false, 0, {}, {}});
+        app.chat.push_back({ChatEntry::Who::Alert, "Quest accepted: Lost in Battle",
+                            "Level 25 quest in The Barrens", false, 0, "Quest",
+                            "I just accepted the quest \"Lost in Battle\". Where should I go?"});
     } else {
         std::string hello = app.bot().kind == BotKind::Demo
-                                ? "Demo / Offline mode. Ask about your quests, zone, or combat, or pick a bot above."
-                                : "Ready. Questions go to " + app.bot().name + " with your live game context.";
-        app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, hello, false, 0});
+                                ? "Demo / Offline mode. Ask a question or try /help, /wowhead, /ah, /quest, /combat."
+                                : "Ready. Questions go to " + app.bot().name + " with live context. Try /help for commands.";
+        app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, hello, false, 0, {}, {}});
     }
 
     const auto startTime = Clock::now();
@@ -916,7 +1061,7 @@ int runHud(const HudOptions& opts) {
 
         if (elapsed - app.lastPoll > 1.0) {
             app.lastPoll = elapsed;
-            refreshSources(app, false);
+            refreshSources(app, false, elapsed);
         }
         collectReplies(app);
 
@@ -938,7 +1083,7 @@ int runHud(const HudOptions& opts) {
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
         applyTheme(1.0f);
-        drawFrame(app, bold);
+        drawFrame(app, bold, elapsed);
         ImGui::Render();
 
         int dw, dh;

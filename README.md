@@ -12,25 +12,32 @@ and look things up on Wowhead, the Armory, combat logs, and the Auction House.
 Ships as a single **Linux AppImage** and a single **portable Windows `.exe`**,
 built from the same C++20 source.
 
-> **Status: Milestone 1 (v0.2.0).** The overlay opens a borderless,
-> always-on-top, semi-transparent HUD with a bot picker, an opacity control, a
-> collapse toggle, a live context strip fed by the addon's `SavedVariables` and
-> the combat log, and a chat pane that sends questions to the chosen bot on a
-> background thread. Screen capture, the global hotkey, and Wowhead / Armory /
-> Auction House lookups come in later milestones
-> (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+> **Status: Milestone 2 (v0.3.0).** Adds live Wowhead Classic lookups,
+> configurable Auction House & Armory/WarcraftLogs lookups, slash commands
+> (`/help`, `/wowhead`, `/ah`, `/quest`, `/combat`, `/status`), proactive
+> **Watch** mode with rate-limited alert cards and one-click **Ask Bot**, a
+> `--install-addon` CLI helper, a Linux AppImage build script, and GitHub
+> Actions CI building both Linux and Windows `.exe` artifacts on every push.
 
 ## The HUD
 
-- **Header bar:** title, **bot picker** (from `config.ini`), opacity button
-  (slider from 35% to 100%), collapse/expand, and close. Drag the window by any
-  empty part of the header; resize it from any edge or corner.
+- **Header bar:** title, **Watch** toggle (proactive coach alerts), **bot
+  picker** (from `config.ini`), opacity button (slider from 35% to 100%),
+  collapse/expand, and close. Drag the window by any empty part of the header;
+  resize it from any edge or corner.
 - **Live context strip:** character name, level and class, location, and active
   quest count from the latest addon snapshot, plus combat-log status
   (**live**, **idle**, or **no combat log**). The chevron expands the quest log
   and recent combat events.
-- **Chat pane:** scrollable history of your questions and the bot's answers,
-  with an input box at the bottom. Press **Enter** or click **Send**.
+- **Chat pane & slash commands:** scrollable history of your questions,
+  proactive Watch alert cards (with one-click **Ask Bot**), and bot/lookup
+  replies (with one-click **Copy URL**). Built-in commands:
+  - `/help` — list all commands
+  - `/wowhead <query>` (or `/wh <query>`) — live Wowhead Classic lookup
+  - `/ah <item>` — Auction House price via `ah_api_url` or local Auctionator scan
+  - `/quest` — active quests with direct Wowhead Classic links
+  - `/combat` — recent combat log events, kills, and deaths
+  - `/status` — character, zone, bags, money, and optional Armory/Logs links
 
 With no configuration, the picker offers **Demo / Offline**, which answers from
 your local game context, so a fresh clone can try the HUD right away.
@@ -76,7 +83,11 @@ BlackGrok-Mountain/
 │       ├── combat_log.{hpp,cpp}  Combat-log tailer (append, truncation, rotation)
 │       ├── bot_router.{hpp,cpp}  config.ini profiles, context block, worker thread
 │       ├── http_client.{hpp,cpp} libcurl on Linux, WinHTTP on Windows
+│       ├── wow_lookup.{hpp,cpp}  Wowhead Classic, AH, Armory & summaries
+│       ├── watcher.{hpp,cpp}     Proactive Watch mode & alert rate-limiting
 │       └── wow_paths.{hpp,cpp}   WoW Forever folder discovery
+├── scripts/build-appimage.sh  Portable Linux AppImage packager
+├── .github/workflows/build.yml Cross-platform Linux + Windows CI
 ├── config.example.ini         Sample configuration with several bot profiles
 ├── docs/ARCHITECTURE.md       v1 design and milestones
 ├── LICENSE
@@ -158,7 +169,7 @@ Each bot is a `[bot.<id>]` section:
 | `auth_header` | Optional header name for the key (default `Authorization: Bearer <key>`). |
 | `timeout` | Request timeout in seconds (default 60). |
 
-Global keys: `opacity`, `active_bot`, `wow_root`.
+Global keys: `opacity`, `active_bot`, `wow_root`, `watch_mode`, `auto_wowhead`, `ah_api_url`, `armory_url`, `warcraftlogs_url`.
 
 Every question carries a compact context block: character, level, class, zone,
 coordinates, active quests, and recent combat events.
@@ -174,11 +185,37 @@ coordinates, active quests, and recent combat events.
 | `--demo-state` | Show built-in sample character, quests, combat log, and a sample Q&A. |
 | `--exit-after <sec>` | Close the HUD after this many seconds (for automated checks). |
 | `--window-pos <x,y>` | Initial window position. |
+| `--install-addon` | Copy `addon/BlackGrokMountain` into `_forever_/Interface/AddOns/`. |
+| `--force` | Allow `--install-addon` to overwrite existing addon files. |
+| `--wowhead <query>` | Run a Wowhead Classic lookup from the command line and exit. |
 | `--help` | Show usage. |
+
+## Prebuilt CI artifacts & Linux AppImage
+
+Every push to `main` runs GitHub Actions CI (`.github/workflows/build.yml`)
+and publishes two downloadable build artifacts on the **Actions** tab:
+
+- `blackgrok-mountain-linux-x86_64` (Linux binary + `config.example.ini` + addon)
+- `blackgrok-mountain-windows-x64` (standalone `blackgrok-mountain.exe` + `config.example.ini` + addon)
+
+To package a single-file Linux AppImage locally:
+
+```sh
+./scripts/build-appimage.sh
+```
 
 ## Install the addon
 
-Copy the `addon/BlackGrokMountain` folder into your WoW Forever AddOns folder:
+Run the built-in installer (auto-detects `_forever_`, refuses to overwrite
+unless `--force` is passed):
+
+```sh
+blackgrok-mountain --install-addon
+# or point at your WoW folder explicitly:
+blackgrok-mountain --install-addon --wow-root /path/to/WoW
+```
+
+Or copy the `addon/BlackGrokMountain` folder manually into your WoW Forever AddOns folder:
 
 - Windows: `<WoW>\_forever_\Interface\AddOns\BlackGrokMountain`
 - Linux (Wine/Proton): the same `_forever_/Interface/AddOns/` folder inside

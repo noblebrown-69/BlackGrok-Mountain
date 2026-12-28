@@ -1,16 +1,17 @@
 #include "bot_router.hpp"
 
 #include "http_client.hpp"
+#include "wow_lookup.hpp"
 #include "wow_paths.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
-#include <string_view>
-#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 namespace bgm {
 
@@ -24,8 +25,16 @@ std::string trim(std::string_view s) {
 }
 
 std::string lower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
+}
+
+bool parseBool(const std::string& v, bool fallback) {
+    const std::string lv = lower(trim(v));
+    if (lv == "1" || lv == "true" || lv == "yes" || lv == "on") return true;
+    if (lv == "0" || lv == "false" || lv == "no" || lv == "off") return false;
+    return fallback;
 }
 
 std::string jsonEscape(const std::string& s) {
@@ -69,7 +78,6 @@ void appendUtf8(std::string& out, unsigned cp) {
     }
 }
 
-// Minimal JSON scanner: finds string values for given keys, in document order.
 struct JsonStringHit {
     std::string key;
     std::string value;
@@ -130,8 +138,6 @@ private:
         return false;
     }
 
-    // Walks the document. When a string is followed by ':', it is a key; the
-    // value that follows, if a string, is recorded with that key.
     void scan(std::vector<JsonStringHit>& hits) {
         int depth = 0;
         while (i_ < s_.size()) {
@@ -152,7 +158,6 @@ private:
                         if (!parseString(val)) return;
                         hits.push_back({str, val, depth});
                     }
-                    // non-string values (objects, arrays) are walked normally
                 }
                 continue;
             }
@@ -192,7 +197,7 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
                 } else {
                     section = &*it;
                 }
-            } else if (name != "overlay" && name != "general") {
+            } else if (name != "overlay" && name != "general" && name != "lookups") {
                 out.warnings.push_back(where + "unknown section [" + name + "] ignored");
             }
             continue;
@@ -235,6 +240,16 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             out.activeBot = value;
         } else if (key == "wow_root") {
             out.wowRoot = value;
+        } else if (key == "watch_mode") {
+            out.watchMode = parseBool(value, out.watchMode);
+        } else if (key == "auto_wowhead") {
+            out.autoWowhead = parseBool(value, out.autoWowhead);
+        } else if (key == "ah_api_url") {
+            out.ahApiUrl = value;
+        } else if (key == "armory_url") {
+            out.armoryUrl = value;
+        } else if (key == "warcraftlogs_url") {
+            out.warcraftlogsUrl = value;
         } else {
             out.warnings.push_back(where + "unknown key '" + key + "' ignored");
         }
@@ -289,7 +304,6 @@ void finalizeConfig(AppConfig& cfg) {
         });
     };
     if (cfg.activeBot.empty() || byId(cfg.activeBot) == cfg.bots.end()) {
-        // Prefer the first configured live bot, otherwise demo.
         auto live = std::find_if(cfg.bots.begin(), cfg.bots.end(),
                                  [](const BotProfile& b) { return b.kind != BotKind::Demo; });
         cfg.activeBot = (cfg.activeBot.empty() && live != cfg.bots.end()) ? live->id
@@ -298,6 +312,91 @@ void finalizeConfig(AppConfig& cfg) {
     } else {
         cfg.activeBot = byId(cfg.activeBot)->id;
     }
+}
+
+bool parseSlashCommand(const std::string& input, std::string& cmd, std::string& arg) {
+    const std::string t = trim(input);
+    if (t.empty() || t[0] != '/') return false;
+    const auto sp = t.find_first_of(" \t");
+    if (sp == std::string::npos) {
+        cmd = lower(t.substr(1));
+        arg.clear();
+    } else {
+        cmd = lower(t.substr(1, sp - 1));
+        arg = trim(t.substr(sp + 1));
+    }
+    return !cmd.empty();
+}
+
+std::string slashHelpText() {
+    return "Slash commands:\n"
+           "  /help              show this command list\n"
+           "  /wowhead <query>   search Wowhead Classic (alias: /wh)\n"
+           "  /ah <item>         look up Auction House price\n"
+           "  /quest             summarize active quests with Wowhead links\n"
+           "  /combat            summarize recent combat log events\n"
+           "  /status            show character, zone, bags, money, and links";
+}
+
+bool runSlashCommand(const std::string& input, const GameContext& ctx,
+                     const LookupConfig& lookupCfg, std::string& replyOut,
+                     bool& okOut, bool allowNetwork) {
+    std::string cmd, arg;
+    if (!parseSlashCommand(input, cmd, arg)) return false;
+
+    if (cmd == "help" || cmd == "?") {
+        okOut = true;
+        replyOut = slashHelpText();
+        return true;
+    }
+    if (cmd == "quest" || cmd == "quests") {
+        okOut = true;
+        replyOut = formatQuestSummary(ctx);
+        return true;
+    }
+    if (cmd == "combat") {
+        okOut = true;
+        replyOut = formatCombatSummary(ctx);
+        return true;
+    }
+    if (cmd == "status" || cmd == "char" || cmd == "character") {
+        okOut = true;
+        replyOut = formatCharacterStatus(ctx, lookupCfg.armoryUrl, lookupCfg.warcraftlogsUrl);
+        return true;
+    }
+    if (cmd == "wowhead" || cmd == "wh") {
+        if (arg.empty()) {
+            okOut = false;
+            replyOut = "Usage: /wowhead <quest, item, NPC, or spell>";
+            return true;
+        }
+        if (!allowNetwork) {
+            okOut = true;
+            replyOut = "Wowhead Classic search: https://www.wowhead.com/classic/search?q=" + urlEncode(arg);
+            return true;
+        }
+        const WowheadResult r = lookupWowhead(arg, 4, 10);
+        okOut = r.ok;
+        replyOut = formatWowheadResult(r);
+        return true;
+    }
+    if (cmd == "ah" || cmd == "price") {
+        if (arg.empty()) {
+            okOut = false;
+            replyOut = "Usage: /ah <item name>";
+            return true;
+        }
+        const std::string realm = (ctx.hasSnapshot && ctx.snapshot.valid) ? ctx.snapshot.realm : std::string();
+        const std::string apiUrl = allowNetwork ? lookupCfg.ahApiUrl : std::string();
+        const AhResult r = lookupAuctionHouse(arg, apiUrl, realm, lookupCfg.foreverDir, 10);
+        okOut = r.ok;
+        replyOut = formatAhResult(r);
+        return true;
+    }
+
+    okOut = false;
+    replyOut = "Unknown command /" + cmd + ". Type /help for available commands.";
+    return true;
 }
 
 std::string buildContextBlock(const GameContext& ctx) {
@@ -379,16 +478,14 @@ std::string buildRequestBody(const BotProfile& bot, const std::string& question,
 std::string extractAnswer(const std::string& body) {
     const std::string t = trim(body);
     if (t.empty()) return {};
-    if (t.front() != '{' && t.front() != '[') return t;  // plain text reply
+    if (t.front() != '{' && t.front() != '[') return t;
     const auto hits = JsonScan(t).strings();
 
-    // OpenAI shape: choices[0].message.content
     for (const auto& h : hits)
         if (h.key == "content" && !h.value.empty()) return trim(h.value);
     for (const char* key : {"answer", "reply", "response", "output", "text", "message", "result"})
         for (const auto& h : hits)
             if (h.key == key && !h.value.empty()) return trim(h.value);
-    // Error shape: {"error": {"message": ...}} is caught by "message" above.
     for (const auto& h : hits)
         if (h.key == "error" && !h.value.empty()) return "Error: " + trim(h.value);
     return {};
@@ -417,7 +514,7 @@ std::string demoAnswer(const std::string& question, const GameContext& ctx) {
     } else if (q.find("quest") != std::string::npos) {
         o << "Your quest log:" << questList();
         if (have) o << "\nYou are in " << (s.zone.empty() ? "an unknown zone" : s.zone)
-                    << ". Ask me about any one of these by name.";
+                    << ". Try /quest for Wowhead links or /wowhead <name> to search.";
     } else if (q.find("where am i") != std::string::npos || q.find("zone") != std::string::npos ||
                q.find("location") != std::string::npos) {
         if (have) {
@@ -437,24 +534,15 @@ std::string demoAnswer(const std::string& question, const GameContext& ctx) {
         if (have) o << "You are " << s.name << ", a level " << s.level << " " << s.klass << ".";
         else o << "No character snapshot found yet.";
     } else if (q.find("combat") != std::string::npos || q.find("fight") != std::string::npos) {
-        if (ctx.recentCombat.empty()) o << "No recent combat events" << (ctx.logFound ? "." : " (combat logging looks off; /combatlog turns it on).");
-        else {
-            o << "Recent combat:";
-            const std::size_t n = ctx.recentCombat.size();
-            for (std::size_t i = n > 5 ? n - 5 : 0; i < n; ++i)
-                o << "\n  - " << ctx.recentCombat[i].time << " " << ctx.recentCombat[i].event
-                  << (ctx.recentCombat[i].dest.empty() ? "" : " " + ctx.recentCombat[i].dest);
-        }
+        o << formatCombatSummary(ctx);
     } else if (q.find("auction") != std::string::npos || q.find(" ah") != std::string::npos ||
                q.rfind("ah", 0) == 0 || q.find("price") != std::string::npos) {
-        o << "Auction House lookups are planned for a later milestone. For now, check your "
-             "Auctionator scan in game; live AH data will be wired in with the lookup clients.";
+        o << "Use /ah <item name> to query your configured ah_api_url or local Auctionator SavedVariables scan.";
     } else {
-        o << "Demo / Offline mode: I'm answering from your local game context only.";
+        o << "Demo / Offline mode: answering from your local game context.";
         if (have) o << " You are " << s.name << ", level " << s.level << " " << s.klass
                     << ", in " << s.zone << ".";
-        o << "\nActive quests:" << questList();
-        o << "\nPick a configured bot in the header to get live answers.";
+        o << "\nType /help for slash commands (/wowhead, /ah, /quest, /combat, /status), or pick a live bot above.";
     }
     return o.str();
 }
@@ -472,12 +560,13 @@ BotWorker::~BotWorker() {
     if (thread_.joinable()) thread_.join();
 }
 
-std::uint64_t BotWorker::ask(const BotProfile& bot, const std::string& question, const GameContext& ctx) {
+std::uint64_t BotWorker::ask(const BotProfile& bot, const std::string& question,
+                             const GameContext& ctx, const LookupConfig& lookupCfg) {
     std::uint64_t id;
     {
         std::lock_guard<std::mutex> lk(mu_);
         id = nextId_++;
-        jobs_.push_back(Job{id, bot, question, buildContextBlock(ctx), ctx});
+        jobs_.push_back(Job{id, bot, question, buildContextBlock(ctx), ctx, lookupCfg});
     }
     cv_.notify_one();
     return id;
@@ -508,16 +597,40 @@ void BotWorker::run() {
 
         BotReply reply;
         reply.id = job.id;
-        if (job.bot.kind == BotKind::Demo) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));  // visible "thinking" beat
+
+        std::string slashReply;
+        bool slashOk = false;
+        if (runSlashCommand(job.question, job.ctx, job.lookupCfg, slashReply, slashOk, true)) {
+            reply.ok = slashOk;
+            reply.text = std::move(slashReply);
+        } else if (job.bot.kind == BotKind::Demo) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(180));
             reply.ok = true;
             reply.text = demoAnswer(job.question, job.ctx);
         } else if (job.bot.url.empty()) {
             reply.text = job.bot.name + " has no url in config.ini.";
         } else {
+            // Optional Wowhead context enrichment for live bots.
+            std::string enrichedCtx = job.contextBlock;
+            if (job.lookupCfg.autoWowhead) {
+                const std::string q = extractLookupQuery(job.question);
+                if (!q.empty()) {
+                    const WowheadResult wh = lookupWowhead(q, 2, 5);
+                    if (wh.ok && !wh.hits.empty()) {
+                        enrichedCtx += "\n[Wowhead Classic references]\n";
+                        for (const auto& h : wh.hits) {
+                            enrichedCtx += "- [" + h.category + " #" + std::to_string(h.id) + "] " +
+                                           h.name + " (" + h.url + ")";
+                            if (!h.summary.empty()) enrichedCtx += ": " + h.summary;
+                            enrichedCtx += "\n";
+                        }
+                    }
+                }
+            }
+
             HttpRequest req;
             req.url = job.bot.url;
-            req.body = buildRequestBody(job.bot, job.question, job.contextBlock);
+            req.body = buildRequestBody(job.bot, job.question, enrichedCtx);
             req.timeoutSeconds = job.bot.timeoutSeconds;
             req.headers.push_back({"Content-Type", "application/json"});
             req.headers.push_back({"Accept", "application/json"});

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(blackgrok-mountain VERSION 0.2.0 LANGUAGES CXX)
+project(blackgrok-mountain VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,7 +64,9 @@ add_executable(blackgrok-mountain
     src/combat_log.cpp
     src/bot_router.cpp
     src/http_client.cpp
-    src/wow_paths.cpp)
+    src/wow_paths.cpp
+    src/wow_lookup.cpp
+    src/watcher.cpp)
 target_compile_definitions(blackgrok-mountain PRIVATE BGM_VERSION="${PROJECT_VERSION}")
 target_link_libraries(blackgrok-mountain PRIVATE bgm_imgui OpenGL::GL)
 

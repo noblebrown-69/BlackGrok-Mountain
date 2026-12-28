@@ -22,6 +22,8 @@
 #include "combat_log.hpp"
 #include "hud.hpp"
 #include "saved_vars.hpp"
+#include "watcher.hpp"
+#include "wow_lookup.hpp"
 #include "wow_paths.hpp"
 
 namespace fs = std::filesystem;
@@ -44,6 +46,9 @@ void printUsage() {
               << "  --demo-state           show built-in sample context and a sample Q&A\n"
               << "  --exit-after <sec>     close the HUD after this many seconds\n"
               << "  --window-pos <x,y>     initial window position\n"
+              << "  --install-addon        install companion addon into _forever_/Interface/AddOns\n"
+              << "  --force                allow --install-addon to overwrite existing addon files\n"
+              << "  --wowhead <query>      run a Wowhead Classic lookup from the CLI and exit\n"
               << "  --help                 show this help\n";
 }
 
@@ -65,7 +70,81 @@ void writeFile(const fs::path& p, const std::string& text) {
     out << text;
 }
 
-int selfTest(const std::string& wowRoot, const std::string& configPath) {
+
+fs::path findAddonSource(const fs::path& exeDir) {
+    std::error_code ec;
+    const std::vector<fs::path> bases = {
+        fs::current_path(ec),
+        exeDir,
+        exeDir.parent_path(),
+        exeDir.parent_path().parent_path(),
+        exeDir.parent_path() / "share" / "blackgrok-mountain",
+    };
+    for (const auto& base : bases) {
+        if (base.empty()) continue;
+        const fs::path cand = base / "addon" / "BlackGrokMountain";
+        if (fs::is_regular_file(cand / "BlackGrokMountain.toc", ec) &&
+            fs::is_regular_file(cand / "BlackGrokMountain.lua", ec)) {
+            return cand;
+        }
+    }
+    return {};
+}
+
+bool installAddon(const std::string& wowRoot, const fs::path& exeDir, bool force,
+                  std::string& message, const fs::path& explicitAddonSrc = {}) {
+    std::error_code ec;
+    const bgm::Discovery d = bgm::discover(wowRoot);
+    fs::path foreverDir = d.foreverDir;
+    if (foreverDir.empty() && !wowRoot.empty()) {
+        const fs::path p(wowRoot);
+        if (fs::is_directory(p / "_forever_", ec)) foreverDir = p / "_forever_";
+        else if (fs::is_directory(p / "Interface", ec) || p.filename() == "_forever_") foreverDir = p;
+    }
+    if (foreverDir.empty()) {
+        message = "Could not locate WoW _forever_ folder. Pass --wow-root <dir> or set BGM_WOW_ROOT.";
+        return false;
+    }
+
+    const fs::path srcDir = explicitAddonSrc.empty() ? findAddonSource(exeDir) : explicitAddonSrc;
+    if (srcDir.empty()) {
+        message = "Could not locate addon/BlackGrokMountain source files (.toc and .lua).";
+        return false;
+    }
+
+    const fs::path destDir = foreverDir / "Interface" / "AddOns" / "BlackGrokMountain";
+    const fs::path tocSrc = srcDir / "BlackGrokMountain.toc";
+    const fs::path luaSrc = srcDir / "BlackGrokMountain.lua";
+    const fs::path tocDst = destDir / "BlackGrokMountain.toc";
+    const fs::path luaDst = destDir / "BlackGrokMountain.lua";
+
+    if (!force && (fs::exists(tocDst, ec) || fs::exists(luaDst, ec))) {
+        message = "Addon already exists at " + destDir.string() + " (pass --force to overwrite).";
+        return false;
+    }
+
+    fs::create_directories(destDir, ec);
+    if (ec) {
+        message = "Failed to create " + destDir.string() + ": " + ec.message();
+        return false;
+    }
+    const auto opts = force ? fs::copy_options::overwrite_existing : fs::copy_options::none;
+    fs::copy_file(tocSrc, tocDst, opts, ec);
+    if (ec) {
+        message = "Failed to copy BlackGrokMountain.toc: " + ec.message();
+        return false;
+    }
+    fs::copy_file(luaSrc, luaDst, opts, ec);
+    if (ec) {
+        message = "Failed to copy BlackGrokMountain.lua: " + ec.message();
+        return false;
+    }
+
+    message = "Installed BlackGrokMountain addon to " + destDir.string();
+    return true;
+}
+
+int selfTest(const std::string& wowRoot, const std::string& configPath, const fs::path& exeDir) {
     int failures = 0;
     int checks = 0;
     auto check = [&](bool ok, const std::string& what) {
@@ -354,6 +433,194 @@ int selfTest(const std::string& wowRoot, const std::string& configPath) {
         }
     }
 
+
+    // 7. Wowhead parsing, URL encoding, HTML stripping, and tooltip parsing (offline).
+    {
+        check(bgm::urlEncode("Mankrik's Wife") == "Mankrik%27s%20Wife", "urlEncode handles spaces and apostrophes");
+        check(bgm::stripHtmlAndEntities("<b>Find</b> Mankrik&#39;s wife<br />at &lt;Barrens&gt;.") ==
+                  "Find Mankrik's wife at <Barrens>.",
+              "stripHtmlAndEntities strips tags and decodes entities");
+
+        const std::string whJson = R"JSON({
+            "search": "Lost in Battle",
+            "results": [
+                {"type": 162, "id": 322468, "name": "Some News Post", "typeName": "News Post", "pinDescription": "News"},
+                {"type": 5, "id": 4921, "name": "Lost in Battle", "typeName": "Quest", "pinFooterText": "Level: 20", "pinDescription": "Find <b>Mankrik&#39;s</b> wife.<br />Return to Crossroads."},
+                {"type": 1, "id": 3432, "name": "Mankrik", "typeName": "NPC", "pinDescription": "Level 15 NPC in The Barrens."}
+            ]
+        })JSON";
+        const auto hits = bgm::parseWowheadSuggestions(whJson, 5);
+        check(hits.size() == 2 && hits[0].id == 4921 && hits[0].category == "Quest" &&
+                  hits[0].url == "https://www.wowhead.com/classic/quest=4921" &&
+                  hits[0].summary.find("Mankrik's wife.") != std::string::npos &&
+                  hits[1].url == "https://www.wowhead.com/classic/npc=3432",
+              "Wowhead suggestions parser filters news and extracts Classic URLs");
+
+        const std::string tip = bgm::parseWowheadTooltip(
+            R"JSON({"name":"Lost in Battle","tooltip":"<table><tr><td><b>Lost in Battle</b><br />Find Mankrik&#39;s wife</td></tr></table>"})JSON");
+        check(tip.find("Find Mankrik's wife") != std::string::npos, "Wowhead tooltip parser strips HTML");
+        check(bgm::extractLookupQuery("Where is \"Lost in Battle\"?") == "Lost in Battle",
+              "extractLookupQuery extracts quoted quest name");
+        check(bgm::extractLookupQuery("Who drops Whirlwind Axe?") == "Whirlwind Axe",
+              "extractLookupQuery extracts trigger query");
+    }
+
+    // 8. Auction House JSON & local Auctionator scan parsing.
+    {
+        bgm::AhPrice p;
+        const bool ok = bgm::parseAhJson(
+            R"JSON({"data":{"itemName":"Copper Ore","realm":"Blackrock","minBuyout":345,"marketValue":410,"quantity":42}})JSON",
+            "Copper Ore", p);
+        check(ok && p.item == "Copper Ore" && p.realm == "Blackrock" && p.minBuyout == 345 &&
+                  p.marketValue == 410 && p.quantity == 42,
+              "AH JSON parser reads buyout, market value, and quantity");
+
+        bgm::AhResult ar;
+        ar.ok = true;
+        ar.query = "Copper Ore";
+        ar.price = p;
+        const std::string formatted = bgm::formatAhResult(ar);
+        check(formatted.find("3s 45c") != std::string::npos && formatted.find("42") != std::string::npos,
+              "AH formatter renders gold/silver/copper and quantity");
+
+        const fs::path ahDir = makeTempDir("ah");
+        const fs::path svDir = ahDir / "WTF" / "Account" / "DEMO" / "SavedVariables";
+        fs::create_directories(svDir);
+        writeFile(svDir / "Auctionator.lua",
+                  "AUCTIONATOR_PRICE_DATABASE = {\n  [\"Peacebloom\"] = { [\"m\"] = 185 },\n}\n");
+        bgm::AhPrice localP;
+        check(bgm::lookupLocalAhScan(ahDir, "peacebloom", localP) && localP.minBuyout == 185 &&
+                  localP.source == "local",
+              "local Auctionator SavedVariables scan extracts item price");
+        std::error_code ec;
+        fs::remove_all(ahDir, ec);
+    }
+
+    // 9. Proactive GameWatcher delta detection & rate-limiting.
+    {
+        bgm::GameWatcher w(30.0, 200);
+        bgm::GameContext ctx;
+        ctx.hasSnapshot = true;
+        ctx.snapshot.valid = true;
+        ctx.snapshot.name = "Tharok";
+        ctx.snapshot.klass = "Warrior";
+        ctx.snapshot.level = 24;
+        ctx.snapshot.zone = "The Barrens";
+        ctx.snapshot.quests.push_back({"Lost in Battle", 4921, 25, false});
+
+        // Baseline update emits no alerts.
+        check(w.update(ctx, 10, 100.0).empty(), "watcher: initial baseline emits no spurious alerts");
+
+        // Trigger zone change, level up, quest completed, quest accepted.
+        ctx.snapshot.zone = "Stonetalon Mountains";
+        ctx.snapshot.level = 25;
+        ctx.snapshot.quests[0].complete = true;
+        ctx.snapshot.quests.push_back({"Goblin Invaders", 1062, 19, false});
+        const auto a1 = w.update(ctx, 10, 105.0);
+        check(a1.size() == 4, "watcher: detects level up, zone change, quest complete, and quest accepted");
+
+        // Rate-limiting: another zone change within cooldown (10s < 30s) is suppressed.
+        ctx.snapshot.zone = "Ashenvale";
+        const auto a2 = w.update(ctx, 10, 115.0);
+        check(a2.empty(), "watcher: rate-limits repeated zone alerts within cooldown");
+
+        // After cooldown (140s - 105s = 35s >= 30s), zone change fires again.
+        ctx.snapshot.zone = "The Barrens";
+        const auto a3 = w.update(ctx, 10, 140.0);
+        check(a3.size() == 1 && a3[0].kind == bgm::WatchKind::ZoneChange,
+              "watcher: emits alert again once cooldown elapses");
+
+        // Combat log deltas: damage spike, boss encounter, and player death.
+        bgm::CombatEvent e1, e2, e3;
+        bgm::parseCombatLogLine(
+            "12/28 20:01:00.000  ENCOUNTER_START,663,\"Lucifron\",9,40", e1);
+        e1.source = "Lucifron";
+        bgm::parseCombatLogLine(
+            "12/28 20:01:04.000  SWING_DAMAGE,Creature-0-1,\"Lucifron\",0xa48,0x0,Player-1-1,\"Tharok\",0x511,0x0,310,0,1,0,0,0,nil,nil,nil",
+            e2);
+        bgm::parseCombatLogLine(
+            "12/28 20:01:05.000  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Player-1-1,\"Tharok\",0x511,0x0",
+            e3);
+        ctx.recentCombat = {e1, e2, e3};
+        const auto a4 = w.update(ctx, 13, 145.0);
+        check(a4.size() == 3, "watcher: detects boss encounter, damage spike, and player death");
+    }
+
+    // 10. Slash command routing & v0.3 config keys.
+    {
+        bgm::AppConfig cfg;
+        std::string err;
+        const bool ok = bgm::parseAppConfig(
+            "watch_mode = false\nauto_wowhead = true\nah_api_url = https://api.example/ah?item={item}\n"
+            "armory_url = https://armory.example/{realm}/{name}\n"
+            "warcraftlogs_url = https://classic.warcraftlogs.com/character/{region}/{realm}/{name}\n",
+            cfg, err);
+        check(ok && !cfg.watchMode && cfg.autoWowhead && !cfg.ahApiUrl.empty() && !cfg.armoryUrl.empty() &&
+                  !cfg.warcraftlogsUrl.empty(),
+              "config parser reads v0.3 watch_mode and lookup URL keys");
+
+        bgm::GameContext ctx;
+        ctx.hasSnapshot = true;
+        ctx.snapshot.valid = true;
+        ctx.snapshot.name = "Tharok";
+        ctx.snapshot.realm = "Blackrock";
+        ctx.snapshot.klass = "Warrior";
+        ctx.snapshot.level = 24;
+        ctx.snapshot.zone = "The Barrens";
+        ctx.snapshot.quests.push_back({"Lost in Battle", 4921, 25, false});
+
+        bgm::LookupConfig lcfg;
+        lcfg.armoryUrl = cfg.armoryUrl;
+        lcfg.warcraftlogsUrl = cfg.warcraftlogsUrl;
+
+        std::string rep;
+        bool rok = false;
+        check(bgm::runSlashCommand("/help", ctx, lcfg, rep, rok, false) && rok &&
+                  rep.find("/wowhead") != std::string::npos,
+              "slash: /help lists commands");
+        check(bgm::runSlashCommand("/quest", ctx, lcfg, rep, rok, false) && rok &&
+                  rep.find("quest=4921") != std::string::npos,
+              "slash: /quest includes Wowhead quest link");
+        check(bgm::runSlashCommand("/status", ctx, lcfg, rep, rok, false) && rok &&
+                  rep.find("https://armory.example/Blackrock/Tharok") != std::string::npos,
+              "slash: /status expands armory URL template");
+        check(bgm::runSlashCommand("/wh Lost in Battle", ctx, lcfg, rep, rok, false) && rok &&
+                  rep.find("Lost%20in%20Battle") != std::string::npos,
+              "slash: /wh routes offline fallback URL");
+        check(bgm::runSlashCommand("/bogus", ctx, lcfg, rep, rok, false) && !rok,
+              "slash: unknown command reports error");
+    }
+
+    // 11. --install-addon into a temp WoW root.
+    {
+        const fs::path tmpRoot = makeTempDir("addon-install");
+        const fs::path fakeAddonSrc = tmpRoot / "src_addon";
+        const fs::path wowDir = tmpRoot / "WoW";
+        fs::create_directories(fakeAddonSrc);
+        fs::create_directories(wowDir / "_forever_" / "Interface" / "AddOns" / "OtherAddon");
+        writeFile(fakeAddonSrc / "BlackGrokMountain.toc", "## Title: BlackGrok Mountain\n");
+        writeFile(fakeAddonSrc / "BlackGrokMountain.lua", "-- test addon\n");
+        writeFile(wowDir / "_forever_" / "Interface" / "AddOns" / "OtherAddon" / "keep.txt", "untouched");
+
+        std::string msg;
+        const bool firstInstall = installAddon(wowDir.string(), exeDir, false, msg, fakeAddonSrc);
+        const fs::path installedDir = wowDir / "_forever_" / "Interface" / "AddOns" / "BlackGrokMountain";
+        check(firstInstall && fs::is_regular_file(installedDir / "BlackGrokMountain.toc") &&
+                  fs::is_regular_file(installedDir / "BlackGrokMountain.lua"),
+              "install-addon: copies .toc and .lua into _forever_/Interface/AddOns/BlackGrokMountain");
+
+        const bool secondNoForce = installAddon(wowDir.string(), exeDir, false, msg, fakeAddonSrc);
+        check(!secondNoForce && msg.find("--force") != std::string::npos,
+              "install-addon: refuses to overwrite without --force");
+
+        const bool thirdForce = installAddon(wowDir.string(), exeDir, true, msg, fakeAddonSrc);
+        check(thirdForce && fs::is_regular_file(wowDir / "_forever_" / "Interface" / "AddOns" / "OtherAddon" / "keep.txt"),
+              "install-addon: overwrites with --force and leaves other addons untouched");
+
+        std::error_code ec;
+        fs::remove_all(tmpRoot, ec);
+    }
+
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";
     std::cout << (failures ? "self-test FAILED" : "self-test PASSED") << "\n";
     return failures ? 1 : 0;
@@ -368,8 +635,8 @@ fs::path exeDirectory(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool version = false, test = false, demo = false;
-    std::string wowRoot, configPath;
+    bool version = false, test = false, demo = false, doInstallAddon = false, forceInstall = false;
+    std::string wowRoot, configPath, wowheadQuery;
     bgm::HudOptions hud;
     hud.exeDir = exeDirectory(argv[0]);
 
@@ -381,14 +648,19 @@ int main(int argc, char** argv) {
             test = true;
         } else if (arg == "--demo-state") {
             demo = true;
+        } else if (arg == "--install-addon") {
+            doInstallAddon = true;
+        } else if (arg == "--force") {
+            forceInstall = true;
         } else if (arg == "--help" || arg == "-h") {
             printUsage();
             return 0;
-        } else if ((arg == "--wow-root" || arg == "--config" || arg == "--exit-after" || arg == "--window-pos") &&
+        } else if ((arg == "--wow-root" || arg == "--config" || arg == "--exit-after" || arg == "--window-pos" || arg == "--wowhead") &&
                    i + 1 < argc) {
             const std::string value = argv[++i];
             if (arg == "--wow-root") wowRoot = value;
             else if (arg == "--config") configPath = value;
+            else if (arg == "--wowhead") wowheadQuery = value;
             else if (arg == "--exit-after") hud.exitAfterSeconds = std::atof(value.c_str());
             else {
                 const auto comma = value.find(',');
@@ -408,7 +680,18 @@ int main(int argc, char** argv) {
         std::cout << "blackgrok-mountain " << kVersion << "\n";
         return 0;
     }
-    if (test) return selfTest(wowRoot, configPath);
+    if (test) return selfTest(wowRoot, configPath, hud.exeDir);
+    if (doInstallAddon) {
+        std::string msg;
+        const bool ok = installAddon(wowRoot, hud.exeDir, forceInstall, msg);
+        (ok ? std::cout : std::cerr) << msg << "\n";
+        return ok ? 0 : 1;
+    }
+    if (!wowheadQuery.empty()) {
+        const bgm::WowheadResult r = bgm::lookupWowhead(wowheadQuery, 5, 10);
+        std::cout << bgm::formatWowheadResult(r) << "\n";
+        return r.ok ? 0 : 1;
+    }
 
     hud.wowRoot = wowRoot;
     hud.configPath = configPath;

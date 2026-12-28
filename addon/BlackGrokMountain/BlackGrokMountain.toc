@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: BlackGrok Mountain
+## Notes: Read-only companion addon for the BlackGrok Mountain overlay.
+## Author: noblebrown-69
+## Version: 0.1.0
+## X-License: MIT
+## SavedVariables: BlackGrokMountainDB
+
+BlackGrokMountain.lua

@@ -17,7 +17,9 @@ A sister Hermes addon is planned.
 Ships as a single **Linux AppImage** and a single **portable Windows `.exe`**,
 built from the same C++20 source.
 
-> **Status: v0.6.2.** Ask your Grok Bot assistants from the desktop HUD: **Ctrl+Shift+G** shows it with the cursor already in its input box, so press the hotkey, type, and press Enter. The question goes to the chosen bot through Discord, and the answer appears on the HUD. The in-game panel searches the bundled quest list, is resizable, and has a tidy footer. Each question attaches matching bundled quest and NPC locations along with Wowhead lookups. Both minimap buttons sit on the edge of the minimap ring, right-click switches bots, and the in-game panel is see-through like the chat window.
+> **Status: v0.8.0.** Docked click-through answer box over the in-game `/bgm` panel (no `/reload` needed to read live answers), plus the **Get answer** (`/reload`) fallback and reliable repeated **Ctrl+Shift+G** global hotkey toggling on X11.
+>
+> **v0.6.2.** Ask your Grok Bot assistants from the desktop HUD: **Ctrl+Shift+G** shows it with the cursor already in its input box, so press the hotkey, type, and press Enter. The question goes to the chosen bot through Discord, and the answer appears on the HUD. The in-game panel searches the bundled quest list, is resizable, and has a tidy footer. Each question attaches matching bundled quest and NPC locations along with Wowhead lookups. Both minimap buttons sit on the edge of the minimap ring, right-click switches bots, and the in-game panel is see-through like the chat window.
 >
 > **v0.4.0.** Adds an in-game Grok minimap button and quest panel to the companion addon, plus a `--watch-wow` auto-start mode with a global show/hide hotkey (**Ctrl+Shift+G**).
 >
@@ -78,6 +80,25 @@ Press **Ctrl+Shift+G**. The HUD appears with keyboard focus in its input box.
 Type the question and press **Enter**. The HUD sends it to the chosen bot
 through Discord with your zone, coordinates, quest log, level, and class, and
 shows the answer. The HUD has to be running (see auto-start below).
+
+### Docked live answers over the in-game panel (v0.8.0)
+
+With docked mode on (the default), replies appear directly over the in-game
+`/bgm` panel's results area in close to real time — **no `/reload` needed**:
+
+- Each outbound question embeds the panel's resolution-independent normalized
+  results rectangle (`@x,y,w,h`) inside the `[BGM:<bot>#<6hex>@x,y,w,h]` tag.
+  Moving or resizing the panel updates the rect on the next send (no chat spam).
+- The HUD locates the WoW client window (X11 / Wine on Linux, Win32 on Windows)
+  and draws a borderless, always-on-top, **click-through** (`XFixes` empty input
+  shape / `WS_EX_TRANSPARENT`), WoW-chat-styled answer box aligned over the
+  panel's results area.
+- The docked box automatically hides whenever WoW loses focus, is minimized, or
+  the `/bgm` panel closes (`[BGM:panel=close]`).
+- Fine-tune alignment with `/bgm dock nudge <x> <y>` (or `dock_offset_x` /
+  `dock_offset_y` in `config.ini`), and toggle with `/bgm dock on|off` (or
+  `dock_enabled = true|false`). The **Get answer** (`ReloadUI()`) button stays
+  available as a backup.
 
 ### Asking from inside the game (v0.7.0)
 

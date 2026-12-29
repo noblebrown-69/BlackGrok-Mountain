@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.7.0"
+local VERSION = "0.8.0"
 local PREFIX = "|cffd8a657BlackGrok Mountain|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -613,7 +613,8 @@ function BGM.SendQuestion(text)
     end
     local bot = BGM.CurrentBot()
     local tag = BGM.NextTag()
-    local wire = "[BGM:" .. bot.id .. "#" .. tag .. "] " .. q
+    local rect = (BGM.DockEnabled and BGM.DockEnabled() and BGM.EncodeResultsRect and BGM.EncodeResultsRect()) or ""
+    local wire = "[BGM:" .. bot.id .. "#" .. tag .. rect .. "] " .. q
     safe(SendChatMessage, wire, "CHANNEL", nil, chanIdx)
     BGM.FlushChatLog()
     local pend = BGM.PendingQuestions()
@@ -799,6 +800,106 @@ function BGM.FooterLayout(w, h, statusH, hintH, hasPending)
     L.rows = math.max(0, math.min(MAX_RESULTS, math.floor(avail / ROW_H)))
     L.rowW = w - 28
     return L
+end
+
+
+-- ---------------------------------------------------------------- docked overlay
+
+function BGM.DockEnabled()
+    local d = db()
+    if d.dockEnabled == nil then return true end
+    return d.dockEnabled and true or false
+end
+
+function BGM.SetDockEnabled(on)
+    local d = db()
+    d.dockEnabled = on and true or false
+    return d.dockEnabled
+end
+
+function BGM.DockOffset()
+    local d = db()
+    return tonumber(d.dockOffsetX) or 0, tonumber(d.dockOffsetY) or 0
+end
+
+function BGM.SetDockOffset(dx, dy)
+    local x, y = tonumber(dx), tonumber(dy)
+    if not x or not y or x ~= x or y ~= y then return nil, nil end
+    x = math.max(-2000, math.min(2000, math.floor(x + 0.5)))
+    y = math.max(-2000, math.min(2000, math.floor(y + 0.5)))
+    local d = db()
+    d.dockOffsetX, d.dockOffsetY = x, y
+    return x, y
+end
+
+-- Computes the panel's results-area rect normalized to [0, 1] in top-left screen
+-- coordinates (resolution- and UI-scale-independent). Returns nx, ny, nw, nh or nil.
+function BGM.ResultsRectNormalized(frameOverride)
+    local f = frameOverride or panel
+    if not f or not f.GetLeft or not f.GetTop or not f.GetWidth or not f.GetHeight then return nil end
+    local left = safe(f.GetLeft, f)
+    local top = safe(f.GetTop, f)
+    local w = safe(f.GetWidth, f)
+    local h = safe(f.GetHeight, f)
+    if type(left) ~= "number" or type(top) ~= "number" or type(w) ~= "number" or type(h) ~= "number" then
+        return nil
+    end
+    if w <= 0 or h <= 0 then return nil end
+    local sw = (type(GetScreenWidth) == "function") and safe(GetScreenWidth) or nil
+    local sh = (type(GetScreenHeight) == "function") and safe(GetScreenHeight) or nil
+    if type(sw) ~= "number" or type(sh) ~= "number" or sw <= 0 or sh <= 0 then return nil end
+
+    local pScale = (f.GetEffectiveScale and safe(f.GetEffectiveScale, f)) or 1
+    if type(pScale) ~= "number" or pScale <= 0 then pScale = 1 end
+    local uScale = (UIParent and UIParent.GetEffectiveScale and safe(UIParent.GetEffectiveScale, UIParent)) or 1
+    if type(uScale) ~= "number" or uScale <= 0 then uScale = 1 end
+
+    local screenW = sw * uScale
+    local screenH = sh * uScale
+    local L = BGM.FooterLayout(w, h, 14, 14, BGM.HasPending())
+    local rx = left + 14
+    local ryTop = top - RESULTS_TOP
+    local rw = math.max(24, w - 28)
+    local rh = math.max(24, h - RESULTS_TOP - L.footerTop)
+
+    local nx = (rx * pScale) / screenW
+    local ny = 1.0 - ((ryTop * pScale) / screenH)
+    local nw = (rw * pScale) / screenW
+    local nh = (rh * pScale) / screenH
+
+    nx = math.max(0, math.min(1, nx))
+    ny = math.max(0, math.min(1, ny))
+    nw = math.max(0.02, math.min(1 - nx, nw))
+    nh = math.max(0.02, math.min(1 - ny, nh))
+    return nx, ny, nw, nh
+end
+
+-- Encodes the normalized results-area rect as "@xxxx,yyyy,wwww,hhhh" (0..10000).
+function BGM.EncodeResultsRect(frameOverride)
+    local nx, ny, nw, nh = BGM.ResultsRectNormalized(frameOverride)
+    if not nx then return "" end
+    local function q10k(v)
+        return math.max(0, math.min(10000, math.floor(v * 10000 + 0.5)))
+    end
+    return string.format("@%d,%d,%d,%d", q10k(nx), q10k(ny), q10k(nw), q10k(nh))
+end
+
+-- Sends a compact dock control marker on the private channel and flushes the chat log.
+-- If joinIfNeeded is false, skips quietly when the channel has not been joined yet.
+function BGM.SendControl(payload, joinIfNeeded)
+    if not payload or payload == "" then return false end
+    local chanIdx = 0
+    if joinIfNeeded then
+        BGM.EnableChatLog()
+        chanIdx = BGM.EnsureChannel()
+    elseif type(GetChannelName) == "function" then
+        local chanName = BGM.ChannelInfo()
+        chanIdx = safe(GetChannelName, chanName) or 0
+    end
+    if not chanIdx or chanIdx == 0 then return false end
+    safe(SendChatMessage, "[BGM:" .. payload .. "]", "CHANNEL", nil, chanIdx)
+    BGM.FlushChatLog()
+    return true
 end
 
 local function stringHeight(fs, fallback)
@@ -995,6 +1096,9 @@ local function makePanel()
 
     panel:SetScript("OnHide", function()
         BGM.MarkAnswersSeen()
+        if BGM.DockEnabled() then
+            BGM.SendControl("panel=close", false)
+        end
     end)
 
     -- Footer, bottom to top: controls row (checkbox, slider, grip), hint, status.
@@ -1087,6 +1191,11 @@ local function makePanel()
     end
     panel:Hide()
     BGM.LayoutPanel()
+    panel:SetScript("OnShow", function()
+        if BGM.DockEnabled() then
+            BGM.SendControl("panel=open" .. BGM.EncodeResultsRect(), false)
+        end
+    end)
     return panel
 end
 
@@ -1252,6 +1361,8 @@ local function printHelp()
     print("  /bgm minimap       restore the Grok minimap button")
     print("  /bgm bot [name] show or choose the bot: blackgrok, donald, ultron")
     print("  /bgm opacity <0-100> set the panel background opacity")
+    print("  /bgm dock on|off   toggle the docked click-through answer box")
+    print("  /bgm dock nudge <x> <y> nudge the docked answer box in pixels")
     print("  /bgm ask <question> show how to ask the selected bot (press " .. HUD_HOTKEY .. " and type on the HUD)")
     print("  /bgm status        show the latest snapshot status")
     print("  /bgm snapshot      record a fresh snapshot now")
@@ -1274,6 +1385,32 @@ local function handleCommand(msg)
         local v = BGM.SetOpacity(rest)
         if v then print(PREFIX .. "panel opacity " .. v .. "%.")
         else print(PREFIX .. "panel opacity is " .. BGM.Opacity() .. "%. Use /bgm opacity <0-100>.") end
+    elseif cmd == "dock" then
+        local sub, args = trim(rest):match("^(%S*)%s*(.-)$")
+        sub = string.lower(sub or "")
+        if sub == "on" then
+            BGM.SetDockEnabled(true)
+            BGM.SendControl("dock=on" .. BGM.EncodeResultsRect(), true)
+            print(PREFIX .. "docked answer box enabled.")
+        elseif sub == "off" then
+            BGM.SetDockEnabled(false)
+            BGM.SendControl("dock=off", true)
+            print(PREFIX .. "docked answer box disabled (use Get answer to reload).")
+        elseif sub == "nudge" then
+            local xs, ys = trim(args):match("^(%S+)%s+(%S+)$")
+            local nx, ny = BGM.SetDockOffset(xs, ys)
+            if nx then
+                BGM.SendControl("nudge=" .. nx .. "," .. ny, true)
+                print(PREFIX .. "dock nudge set to " .. nx .. ", " .. ny .. " px.")
+            else
+                local cx, cy = BGM.DockOffset()
+                print(PREFIX .. "dock nudge is " .. cx .. ", " .. cy .. " px. Use /bgm dock nudge <x> <y>.")
+            end
+        else
+            local cx, cy = BGM.DockOffset()
+            print(PREFIX .. "dock is " .. (BGM.DockEnabled() and "on" or "off") ..
+                  " (nudge " .. cx .. ", " .. cy .. " px). Use /bgm dock on|off or /bgm dock nudge <x> <y>.")
+        end
     elseif cmd == "bot" then
         BGM.SelectBot(rest)
         print(PREFIX .. "questions go to " .. BGM.CurrentBot().name .. ". Right-click the minimap button to switch.")

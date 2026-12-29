@@ -49,6 +49,7 @@
 #include "watcher.hpp"
 #include "wow_lookup.hpp"
 #include "wow_paths.hpp"
+#include "dock.hpp"
 #include "hotkey.hpp"
 #include "wow_process.hpp"
 
@@ -1320,6 +1321,70 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
 
         std::error_code ec;
         fs::remove_all(tmp, ec);
+    }
+
+
+    // Docked mode: normalized rect parsing, geometry mapping, window matching, control markers, config.
+    {
+        bgm::NormalizedRect nr;
+        check(bgm::parseNormalizedRect("1250,2500,3000,4000", nr) && nr.valid &&
+                  std::fabs(nr.x - 0.125f) < 0.0005f && std::fabs(nr.y - 0.25f) < 0.0005f &&
+                  std::fabs(nr.w - 0.30f) < 0.0005f && std::fabs(nr.h - 0.40f) < 0.0005f,
+              "dock: parses normalized 0..10000 rect");
+        check(!bgm::parseNormalizedRect("1250,2500,0,4000", nr), "dock: rejects zero width rect");
+        check(!bgm::parseNormalizedRect("1250,2500,10001,4000", nr), "dock: rejects out-of-range rect");
+        check(!bgm::parseNormalizedRect("bad,1,2,3", nr), "dock: rejects non-numeric rect");
+
+        const bgm::ScreenRect wowClient{100, 40, 1920, 1080};
+        bgm::parseNormalizedRect("1000,2000,2500,3000", nr);
+        const bgm::ScreenRect docked = bgm::computeDockedRect(wowClient, nr, 12, -8);
+        check(docked.x == 100 + 192 + 12 && docked.y == 40 + 216 - 8 &&
+                  docked.w == 480 && docked.h == 324,
+              "dock: maps normalized rect onto offset WoW client area with pixel nudge");
+
+        bgm::parseNormalizedRect("5000,5000,200,200", nr);
+        const bgm::ScreenRect clamped = bgm::computeDockedRect(wowClient, nr, 0, 0, 160, 80);
+        check(clamped.w == 160 && clamped.h == 80, "dock: enforces minimum readable box size");
+
+        check(bgm::isWowWindowMatch("World of Warcraft", "") &&
+                  bgm::isWowWindowMatch("Wine", "wow.exe Wow.exe") &&
+                  !bgm::isWowWindowMatch("BlackGrok Mountain", "") &&
+                  !bgm::isWowWindowMatch("HermesVale", "") &&
+                  !bgm::isWowWindowMatch("WowUp", "wowup"),
+              "dock: matches WoW/Wine windows and ignores HUD/WowUp");
+
+        bgm::GameQuestion dq;
+        check(bgm::parseChatLogQuestion(
+                  "12/28 19:20:00.123  [5. bgm7a3f1c] Oda: [BGM:illidan#a1b2c3@1250,2500,3000,4000] Where is Mankrik?",
+                  "Oda", dq) &&
+                  dq.bot == "illidan" && dq.tag == "a1b2c3" && dq.dockRect.valid &&
+                  std::fabs(dq.dockRect.x - 0.125f) < 0.0005f && dq.question == "Where is Mankrik?",
+              "dock: chat bridge extracts @x,y,w,h rect alongside bot and tag");
+
+        bgm::GameControl ctrl;
+        check(bgm::parseChatLogControl("12/28 19:20:01.000  [5. bgm7a3f1c] Oda: [BGM:panel=open@1000,2000,3000,4000]",
+                                       "Oda", ctrl) &&
+                  ctrl.kind == bgm::GameControlKind::PanelOpen && ctrl.dockRect.valid,
+              "dock: parses panel=open control marker with rect");
+        check(bgm::parseChatLogControl("12/28 19:20:02.000  [5. bgm7a3f1c] Oda: [BGM:panel=close]", "Oda", ctrl) &&
+                  ctrl.kind == bgm::GameControlKind::PanelClose,
+              "dock: parses panel=close control marker");
+        check(bgm::parseChatLogControl("12/28 19:20:03.000  [5. bgm7a3f1c] Oda: [BGM:dock=off]", "Oda", ctrl) &&
+                  ctrl.kind == bgm::GameControlKind::DockOff,
+              "dock: parses dock=off control marker");
+        check(bgm::parseChatLogControl("12/28 19:20:04.000  [5. bgm7a3f1c] Oda: [BGM:nudge=-15,20]", "Oda", ctrl) &&
+                  ctrl.kind == bgm::GameControlKind::Nudge && ctrl.nudgeX == -15 && ctrl.nudgeY == 20,
+              "dock: parses nudge=dx,dy control marker");
+        check(!bgm::parseChatLogControl("12/28 19:20:05.000  [5. bgm7a3f1c] Stranger: [BGM:panel=close]", "Oda", ctrl),
+              "dock: ignores control marker from another player");
+        check(!bgm::parseChatLogQuestion("12/28 19:20:05.000  [5. bgm7a3f1c] Oda: [BGM:panel=close]", "Oda", dq),
+              "dock: control markers are never misparsed as questions");
+
+        bgm::AppConfig dc;
+        std::string derr;
+        check(bgm::parseAppConfig("dock_enabled = false\ndock_offset_x = -12\ndock_offset_y = 18\n", dc, derr) &&
+                  !dc.dockEnabled && dc.dockOffsetX == -12 && dc.dockOffsetY == 18,
+              "dock: config parses dock_enabled, dock_offset_x, and dock_offset_y");
     }
 
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";

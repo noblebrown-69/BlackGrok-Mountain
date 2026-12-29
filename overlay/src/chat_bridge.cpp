@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 
 namespace bgm {
 
@@ -28,7 +29,6 @@ std::string baseName(std::string s) {
     return lower(trim(s));
 }
 
-// Text between the first '[' and the matching ']' after position from.
 bool bracketName(const std::string& s, std::size_t from, std::string& name) {
     const auto a = s.find('[', from);
     if (a == std::string::npos) return false;
@@ -38,70 +38,22 @@ bool bracketName(const std::string& s, std::size_t from, std::string& name) {
     return true;
 }
 
-}  // namespace
-
-std::string stripChatEscapes(const std::string& s) {
-    std::string o;
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        if (s[i] != '|' || i + 1 >= s.size()) { o += s[i]; continue; }
-        const char n = s[i + 1];
-        if (n == '|') { o += '|'; ++i; }
-        else if (n == 'c' && i + 9 < s.size()) { i += 9; }
-        else if (n == 'r') { ++i; }
-        else if (n == 'H') {  // |Hlink|hvisible|h -> visible
-            const auto h = s.find("|h", i + 2);
-            if (h == std::string::npos) { ++i; continue; }
-            i = h + 1;
-        } else if (n == 'h') { ++i; }
-        else if (n == 'T') {  // texture
-            const auto e = s.find("|t", i + 2);
-            if (e == std::string::npos) { ++i; continue; }
-            i = e + 1;
-        } else if (n == 'K') {  // |Kp1|k
-            ++i;
-        } else if (n == 'k') { ++i; }
-        else if (n == 'n') { ++i; }
-        else o += s[i];
-    }
-    return o;
+bool parseSignedInt(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (!end || *end != '\0') return false;
+    out = static_cast<int>(v);
+    return true;
 }
 
-bool parseChatLogQuestion(const std::string& rawLine, const std::string& ownName, GameQuestion& out) {
-    std::string line = rawLine;
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-    const std::string prefix = "[BGM";
-    const auto t = line.find(prefix);
-    if (t == std::string::npos) return false;
-    const auto close = line.find(']', t);
-    if (close == std::string::npos) return false;
-
-    std::string bot;
-    std::string qtag;
-    if (line[t + 4] == ':') {
-        const std::string spec = trim(line.substr(t + 5, close - t - 5));
-        const auto hash = spec.find('#');
-        if (hash != std::string::npos) {
-            bot = lower(trim(spec.substr(0, hash)));
-            qtag = lower(trim(spec.substr(hash + 1)));
-        } else {
-            bot = lower(spec);
-        }
-    } else if (line[t + 4] == '#') {
-        qtag = lower(trim(line.substr(t + 5, close - t - 5)));
-    } else if (t + 4 != close) {
-        return false;
-    }
-
-    const std::string question = trim(stripChatEscapes(line.substr(close + 1)));
-    if (question.empty()) return false;
-
-    // Header is everything before the tag; strip WoW link escapes so both
-    // retail-style "|Hchannel:...|h[5. chan]|h |Hplayer:Oda|h[Oda]|h:" and
-    // Forever-style "[5. chan] Oda:" normalize cleanly.
-    const std::string head = stripChatEscapes(line.substr(0, t));
-    std::string sender;
-    std::string channel;
-    bool outgoing = false;
+// Parses the log line header before "[BGM..." and enforces ownName ownership.
+bool parseHeaderAndCheckOwn(const std::string& rawHead, const std::string& ownName,
+                            std::string& sender, std::string& channel, bool& outgoing) {
+    const std::string head = stripChatEscapes(rawHead);
+    sender.clear();
+    channel.clear();
+    outgoing = false;
 
     const auto to = head.find(" To ");
     if (to != std::string::npos) {
@@ -111,7 +63,6 @@ bool parseChatLogQuestion(const std::string& rawLine, const std::string& ownName
             if (colon != std::string::npos) sender = trim(head.substr(to + 4, colon - (to + 4)));
         }
     } else {
-        // Look for "[<num>. <channel>]" prefix first (channel messages).
         std::size_t pos = 0;
         std::size_t chanEnd = std::string::npos;
         while (true) {
@@ -142,11 +93,145 @@ bool parseChatLogQuestion(const std::string& rawLine, const std::string& ownName
 
     const std::string own = baseName(ownName);
     if (outgoing) {
-        // The player wrote it. If the target is known and is someone else,
-        // it is not a bridge message.
         if (!own.empty() && !sender.empty() && baseName(sender) != own) return false;
     } else {
         if (own.empty() || sender.empty() || baseName(sender) != own) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+std::string stripChatEscapes(const std::string& s) {
+    std::string o;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '|' || i + 1 >= s.size()) { o += s[i]; continue; }
+        const char n = s[i + 1];
+        if (n == '|') { o += '|'; ++i; }
+        else if (n == 'c' && i + 9 < s.size()) { i += 9; }
+        else if (n == 'r') { ++i; }
+        else if (n == 'H') {
+            const auto h = s.find("|h", i + 2);
+            if (h == std::string::npos) { ++i; continue; }
+            i = h + 1;
+        } else if (n == 'h') { ++i; }
+        else if (n == 'T') {
+            const auto e = s.find("|t", i + 2);
+            if (e == std::string::npos) { ++i; continue; }
+            i = e + 1;
+        } else if (n == 'K') {
+            ++i;
+        } else if (n == 'k') { ++i; }
+        else if (n == 'n') { ++i; }
+        else o += s[i];
+    }
+    return o;
+}
+
+bool parseChatLogControl(const std::string& rawLine, const std::string& ownName, GameControl& out) {
+    out = {};
+    std::string line = rawLine;
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    const std::string prefix = "[BGM:";
+    const auto t = line.find(prefix);
+    if (t == std::string::npos) return false;
+    const auto close = line.find(']', t);
+    if (close == std::string::npos) return false;
+
+    std::string spec = trim(line.substr(t + prefix.size(), close - (t + prefix.size())));
+    NormalizedRect rect;
+    const auto at = spec.find('@');
+    if (at != std::string::npos) {
+        parseNormalizedRect(trim(spec.substr(at + 1)), rect);
+        spec = trim(spec.substr(0, at));
+    }
+    const std::string low = lower(spec);
+
+    GameControl ctrl;
+    ctrl.dockRect = rect;
+    if (low == "panel=open") {
+        ctrl.kind = GameControlKind::PanelOpen;
+    } else if (low == "panel=close") {
+        ctrl.kind = GameControlKind::PanelClose;
+    } else if (low == "dock=on") {
+        ctrl.kind = GameControlKind::DockOn;
+    } else if (low == "dock=off") {
+        ctrl.kind = GameControlKind::DockOff;
+    } else if (low.rfind("nudge=", 0) == 0) {
+        const std::string rest = low.substr(6);
+        const auto comma = rest.find(',');
+        if (comma == std::string::npos) return false;
+        int dx = 0, dy = 0;
+        if (!parseSignedInt(trim(rest.substr(0, comma)), dx) ||
+            !parseSignedInt(trim(rest.substr(comma + 1)), dy)) {
+            return false;
+        }
+        ctrl.kind = GameControlKind::Nudge;
+        ctrl.nudgeX = std::clamp(dx, -2000, 2000);
+        ctrl.nudgeY = std::clamp(dy, -2000, 2000);
+    } else {
+        return false;
+    }
+
+    bool outgoing = false;
+    if (!parseHeaderAndCheckOwn(line.substr(0, t), ownName, ctrl.sender, ctrl.channel, outgoing)) {
+        return false;
+    }
+    out = std::move(ctrl);
+    return true;
+}
+
+bool parseChatLogQuestion(const std::string& rawLine, const std::string& ownName, GameQuestion& out) {
+    out = {};
+    std::string line = rawLine;
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    const std::string prefix = "[BGM";
+    const auto t = line.find(prefix);
+    if (t == std::string::npos) return false;
+    const auto close = line.find(']', t);
+    if (close == std::string::npos) return false;
+
+    std::string bot;
+    std::string qtag;
+    NormalizedRect dockRect;
+    if (line[t + 4] == ':') {
+        std::string spec = trim(line.substr(t + 5, close - t - 5));
+        // Reject control markers (panel=..., dock=..., nudge=...) from being parsed as questions.
+        if (spec.find('=') != std::string::npos) return false;
+        const auto at = spec.find('@');
+        if (at != std::string::npos) {
+            parseNormalizedRect(trim(spec.substr(at + 1)), dockRect);
+            spec = trim(spec.substr(0, at));
+        }
+        const auto hash = spec.find('#');
+        if (hash != std::string::npos) {
+            bot = lower(trim(spec.substr(0, hash)));
+            qtag = lower(trim(spec.substr(hash + 1)));
+        } else {
+            bot = lower(spec);
+        }
+    } else if (line[t + 4] == '#') {
+        std::string spec = trim(line.substr(t + 5, close - t - 5));
+        const auto at = spec.find('@');
+        if (at != std::string::npos) {
+            parseNormalizedRect(trim(spec.substr(at + 1)), dockRect);
+            spec = trim(spec.substr(0, at));
+        }
+        qtag = lower(spec);
+    } else if (line[t + 4] == '@') {
+        parseNormalizedRect(trim(line.substr(t + 5, close - t - 5)), dockRect);
+    } else if (t + 4 != close) {
+        return false;
+    }
+
+    const std::string question = trim(stripChatEscapes(line.substr(close + 1)));
+    if (question.empty()) return false;
+
+    std::string sender;
+    std::string channel;
+    bool outgoing = false;
+    if (!parseHeaderAndCheckOwn(line.substr(0, t), ownName, sender, channel, outgoing)) {
+        return false;
     }
 
     out.bot = bot;
@@ -155,6 +240,7 @@ bool parseChatLogQuestion(const std::string& rawLine, const std::string& ownName
     out.sender = sender;
     out.channel = channel;
     out.outgoing = outgoing;
+    out.dockRect = dockRect;
     return true;
 }
 
@@ -172,7 +258,7 @@ std::vector<std::string> ChatLogTail::poll() {
         offset_ = size;
         return lines;
     }
-    if (size < offset_) { offset_ = 0; partial_.clear(); }  // truncated or rotated
+    if (size < offset_) { offset_ = 0; partial_.clear(); }
     if (size == offset_) return lines;
 
     std::ifstream in(file_, std::ios::binary);
@@ -197,3 +283,4 @@ std::vector<std::string> ChatLogTail::poll() {
 }
 
 }  // namespace bgm
+

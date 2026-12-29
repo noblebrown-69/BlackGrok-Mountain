@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(blackgrok-mountain VERSION 0.7.0 LANGUAGES CXX)
+project(blackgrok-mountain VERSION 0.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,7 +74,8 @@ add_executable(blackgrok-mountain
     src/wow_lookup.cpp
     src/watcher.cpp
     src/hotkey.cpp
-    src/wow_process.cpp)
+    src/wow_process.cpp
+    src/dock.cpp)
 target_compile_definitions(blackgrok-mountain PRIVATE BGM_VERSION="${PROJECT_VERSION}")
 target_link_libraries(blackgrok-mountain PRIVATE bgm_imgui OpenGL::GL)
 

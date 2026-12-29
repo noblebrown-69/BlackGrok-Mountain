@@ -289,13 +289,13 @@ BlackGrokMountainDB.pending = {}
 btn.scripts.OnClick(btn, "RightButton")
 box:SetText("And now?")
 box.scripts.OnEnterPressed(box)
-check(#sent == 2 and sent[2].msg:find("^%[BGM:donald#%x%x%x%x%x%x%] And now%?$") ~= nil,
+check(sent[#sent].msg:find("^%[BGM:donald#%x%x%x%x%x%x.*%] And now%?$") ~= nil,
       "after switching bots Enter tags the new bot")
 check(panel.hint and panel.hint:GetText():find("Donald", 1, true) ~= nil, "footer hint follows the selected bot")
 btn.scripts.OnClick(btn, "RightButton")
 btn.scripts.OnClick(btn, "RightButton")
 slash("ask hello there")
-check(#sent == 3 and sent[3].msg:find("^%[BGM:blackgrok#%x%x%x%x%x%x%] hello there$") ~= nil,
+check(sent[#sent].msg:find("^%[BGM:blackgrok#%x%x%x%x%x%x.*%] hello there$") ~= nil,
       "/bgm ask sends a tagged channel message")
 BlackGrokMountainDB.pending = {}
 
@@ -471,6 +471,76 @@ local restoredW, restoredH = BGM.ClampPanelSize(BlackGrokMountainDB.panelW, Blac
 check(restoredW == 600 and restoredH == 500, "saved size is what the next login restores")
 local badW, badH = BGM.ClampPanelSize("wide", -5)
 check(badW == 380 and badH == 250, "corrupt saved size is clamped or defaulted (got " .. badW .. "x" .. badH .. ")")
+
+
+-- ---- docked mode: normalized rect, wire encoding, open/close markers, /bgm dock
+GetScreenWidth = function() return 1920 end
+GetScreenHeight = function() return 1080 end
+UIParent.GetEffectiveScale = function() return 1.0 end
+panel.GetEffectiveScale = function() return 1.0 end
+panel.left, panel.top = 100, 900
+panel:SetSize(400, 360)
+
+local nx, ny, nw, nh = BGM.ResultsRectNormalized(panel)
+check(nx ~= nil and math.abs(nx - (114 / 1920)) < 0.001 and
+      math.abs(ny - (1.0 - (830 / 1080))) < 0.001 and
+      math.abs(nw - (372 / 1920)) < 0.001 and nh > 0.10,
+      "dock: normalizes panel results rect into [0,1] top-left screen coords")
+
+local enc = BGM.EncodeResultsRect(panel)
+check(enc:match("^@%d+,%d+,%d+,%d+$") ~= nil, "dock: encodes normalized rect as @x,y,w,h (" .. enc .. ")")
+
+-- Scale independence: half UI scale with doubled screen units gives identical normalized rect
+GetScreenWidth = function() return 3840 end
+GetScreenHeight = function() return 2160 end
+UIParent.GetEffectiveScale = function() return 0.5 end
+panel.GetEffectiveScale = function() return 0.5 end
+panel.left, panel.top = 200, 1800
+panel:SetSize(800, 720)
+local nx2, ny2, nw2 = BGM.ResultsRectNormalized(panel)
+check(math.abs(nx2 - (214 / 3840)) < 0.001 and math.abs(nw2 - (772 / 3840)) < 0.001,
+      "dock: accounts for panel and UIParent effective scale")
+
+-- Reset to 1920x1080 scale 1
+GetScreenWidth = function() return 1920 end
+GetScreenHeight = function() return 1080 end
+UIParent.GetEffectiveScale = function() return 1.0 end
+panel.GetEffectiveScale = function() return 1.0 end
+panel.left, panel.top = 100, 900
+panel:SetSize(400, 360)
+
+local sentBefore = #sent
+BGM.SendQuestion("Where is Mankrik?")
+check(#sent == sentBefore + 1 and sent[#sent].msg:find("@%d+,%d+,%d+,%d+%] Where is Mankrik%?") ~= nil,
+      "dock: SendQuestion embeds @x,y,w,h rect in the wire tag")
+
+-- Dragging / resizing does NOT emit chat spam
+local beforeDrag = #sent
+panel.left, panel.top = 250, 820
+panel.scripts.OnDragStop(panel)
+check(#sent == beforeDrag, "dock: moving panel does not spam chat")
+
+-- Panel hide/show emits panel=close / panel=open markers
+local beforeHide = #sent
+if panel.scripts.OnHide then panel.scripts.OnHide(panel) end
+check(#sent == beforeHide + 1 and sent[#sent].msg == "[BGM:panel=close]",
+      "dock: hiding panel sends [BGM:panel=close]")
+local beforeShow = #sent
+if panel.scripts.OnShow then panel.scripts.OnShow(panel) end
+check(#sent == beforeShow + 1 and sent[#sent].msg:match("^%[BGM:panel=open@%d+,%d+,%d+,%d+%]$") ~= nil,
+      "dock: showing panel sends [BGM:panel=open@x,y,w,h]")
+
+-- /bgm dock off, on, nudge
+SlashCmdList.BLACKGROKMOUNTAIN("dock off")
+check(not BGM.DockEnabled() and sent[#sent].msg == "[BGM:dock=off]",
+      "dock: /bgm dock off disables dock and notifies HUD")
+SlashCmdList.BLACKGROKMOUNTAIN("dock on")
+check(BGM.DockEnabled() and sent[#sent].msg:match("^%[BGM:dock=on") ~= nil,
+      "dock: /bgm dock on enables dock and notifies HUD")
+SlashCmdList.BLACKGROKMOUNTAIN("dock nudge -10 14")
+local ox, oy = BGM.DockOffset()
+check(ox == -10 and oy == 14 and sent[#sent].msg == "[BGM:nudge=-10,14]",
+      "dock: /bgm dock nudge saves offset and notifies HUD")
 
 out(passed .. "/" .. (passed + failed) .. " harness checks passed")
 os.exit(failed == 0 and 0 or 1)

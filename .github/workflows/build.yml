@@ -27,8 +27,8 @@ jobs:
 
       - name: Verify --version and --self-test
         run: |
-          ./build/blackgrok-mountain --version
-          ./build/blackgrok-mountain --self-test --config config.example.ini
+          tools/run-bounded.sh -- ./build/blackgrok-mountain --version
+          tools/run-bounded.sh -- ./build/blackgrok-mountain --self-test --config config.example.ini
 
       - name: Stage Linux artifact
         run: |

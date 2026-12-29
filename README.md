@@ -324,8 +324,8 @@ git clone https://github.com/noblebrown-69/BlackGrok-Mountain.git
 cd BlackGrok-Mountain
 cmake -S overlay -B /tmp/bgm-build -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/bgm-build -j
-/tmp/bgm-build/blackgrok-mountain --version
-/tmp/bgm-build/blackgrok-mountain --self-test
+tools/run-bounded.sh -- /tmp/bgm-build/blackgrok-mountain --version
+tools/run-bounded.sh -- /tmp/bgm-build/blackgrok-mountain --self-test
 /tmp/bgm-build/blackgrok-mountain
 ```
 
@@ -348,6 +348,31 @@ is needed. To use vcpkg instead:
 `vcpkg install sdl2:x64-windows-static` and add
 `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
 Pass `-DBGM_FETCH_SDL2=ON` to always build SDL2 from source.
+
+## Testing
+
+On Linux, run every ad-hoc GUI or AppImage QA launch on an **isolated display**
+(never your active desktop) through the bounded launcher:
+
+```bash
+tools/run-bounded.sh --timeout 120 -- <binary> --config <test-config>
+```
+
+Use a separate test config based on `config.example.ini`, with a unique filename
+such as `/tmp/blackgrok-mountain-qa.ini`. The launcher stops the whole process group when the
+command exits, the timeout expires, or the launcher is interrupted, including
+child processes of AppImage runtimes. Run it in the foreground and do not nest
+calls. Use the normal launch command for your everyday HUD.
+
+To check for leftovers before and after a test, pass only that unique test
+config path to `--pattern`:
+
+```bash
+tools/run-bounded.sh --timeout 120 --pattern '/tmp/blackgrok-mountain-qa[.]ini' -- ./build/blackgrok-mountain --config /tmp/blackgrok-mountain-qa.ini
+```
+
+Do not use a broad `--pattern blackgrok-mountain` on a machine running the live HUD,
+because it also matches the live HUD.
 
 ## Connect your own Grok Bot assistants over Discord (v0.6.0)
 

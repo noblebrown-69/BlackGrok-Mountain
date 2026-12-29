@@ -294,5 +294,21 @@ btn.scripts.OnEnter(btn)  -- must not error without GameTooltip
 local ok = pcall(function() slash("find Mankrik") end)
 check(ok, "search still works when C_Map, C_QuestLog, and GameTooltip are missing")
 
+
+-- Custom bot list synced from config.ini + arbitrary /bgm bot <name>
+BGM.SetBots({
+    { id = "guide", name = "GuideBot" },
+    { id = "scout", name = "Scout" },
+})
+check(BGM.CurrentBot().id == "guide" and BGM.CurrentBot().name == "GuideBot",
+      "SetBots switches addon bot list to config.ini bots")
+BGM.CycleBot()
+check(BGM.CurrentBot().id == "scout", "CycleBot cycles through custom bot list")
+BGM.SelectBot("CustomBot")
+check(BGM.CurrentBot().id == "custombot" and BGM.CurrentBot().name == "CustomBot",
+      "SelectBot accepts any custom bot name dynamically")
+BGM.SetBots(nil)
+check(BGM.CurrentBot().id == "blackgrok", "SetBots(nil) restores default bot list")
+
 out(passed .. "/" .. (passed + failed) .. " harness checks passed")
 os.exit(failed == 0 and 0 or 1)

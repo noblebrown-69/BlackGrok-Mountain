@@ -20,12 +20,16 @@ local MAX_RESULTS = 6
 local MINIMAP_EDGE = 8
 local DEFAULT_OPACITY = 30   -- percent; chat-window-like, see-through
 
--- Personas the HUD knows (config.ini [bot.<id>]). Right-click cycles them.
-local BOTS = {
+-- Bots the HUD knows (synced from config.ini by --install-addon via BotList.lua).
+-- Right-click the minimap button to cycle them, or use /bgm bot <name>.
+local DEFAULT_BOTS = {
     { id = "blackgrok", name = "BlackGrok" },
     { id = "donald", name = "Donald" },
     { id = "ultron", name = "Ultron" },
 }
+local BOTS = (type(_G.BlackGrokMountainBots) == "table" and #_G.BlackGrokMountainBots > 0)
+    and _G.BlackGrokMountainBots
+    or DEFAULT_BOTS
 
 local BGM = {}
 _G.BlackGrokMountain = BGM   -- exposed for the offline test harness
@@ -357,6 +361,38 @@ end
 
 function BGM.CurrentBot()
     return BOTS[BGM.BotIndex()]
+end
+
+function BGM.Bots()
+    return BOTS
+end
+
+function BGM.SetBots(list)
+    if type(list) == "table" and #list > 0 then
+        BOTS = list
+    else
+        BOTS = DEFAULT_BOTS
+    end
+    db().bot = 1
+    return BOTS
+end
+
+function BGM.SelectBot(want)
+    want = trim(want or "")
+    if want == "" then return BGM.CurrentBot() end
+    local lc = string.lower(want)
+    for i, b in ipairs(BOTS) do
+        if string.lower(b.id) == lc or string.lower(b.name) == lc then
+            db().bot = i
+            return BOTS[i]
+        end
+    end
+    -- Allow selecting any custom bot name from config.ini without reinstalling.
+    local id = lc:gsub("[^%w_%-]", "")
+    if id == "" then return BGM.CurrentBot() end
+    table.insert(BOTS, { id = id, name = want })
+    db().bot = #BOTS
+    return BOTS[#BOTS]
 end
 
 function BGM.CycleBot()
@@ -813,10 +849,7 @@ local function handleCommand(msg)
         if v then print(PREFIX .. "panel opacity " .. v .. "%.")
         else print(PREFIX .. "panel opacity is " .. BGM.Opacity() .. "%. Use /bgm opacity <0-100>.") end
     elseif cmd == "bot" then
-        local want = string.lower(trim(rest))
-        for i, b in ipairs(BOTS) do
-            if b.id == want or string.lower(b.name) == want then db().bot = i end
-        end
+        BGM.SelectBot(rest)
         print(PREFIX .. "questions go to " .. BGM.CurrentBot().name .. ". Right-click the minimap button to switch.")
     elseif cmd == "ask" then
         local msg = BGM.SendQuestion(rest)

@@ -19,6 +19,7 @@
 #include <thread>
 
 #include "bot_router.hpp"
+#include "discord_client.hpp"
 #include "combat_log.hpp"
 #include "chat_bridge.hpp"
 #include "hud.hpp"
@@ -52,6 +53,8 @@ void printUsage() {
               << "  --install-addon        install companion addon into _forever_/Interface/AddOns\n"
               << "  --force                allow --install-addon to overwrite existing addon files\n"
               << "  --wowhead <query>      run a Wowhead Classic lookup from the CLI and exit\n"
+              << "  --bot <id>             bot id/name to use with --ask\n"
+              << "  --ask <question>       ask a configured bot from the CLI and exit\n"
               << "  --watch-wow            start hidden; stay resident and follow the WoW process\n"
               << "                         (show/hide with " << bgm::kDefaultHotkey << " or --toggle)\n"
               << "  --toggle               ask the running HUD to show or hide, then exit\n"
@@ -155,6 +158,42 @@ bool installAddon(const std::string& wowRoot, const fs::path& exeDir, bool force
         if (ec) {
             message = "Failed to copy " + f.filename().string() + ": " + ec.message();
             return false;
+        }
+    }
+
+    // Sync configured bot names from config.ini into BotList.lua so in-game
+    // right-click cycling and /bgm bot match the user's HUD picker.
+    if (explicitAddonSrc.empty()) {
+        const fs::path cfgPath = bgm::findConfigFile("", exeDir);
+        bgm::AppConfig cfg;
+        std::string cfgErr;
+        if (!cfgPath.empty() && bgm::loadAppConfig(cfgPath, cfg, cfgErr)) {
+            bgm::finalizeConfig(cfg);
+            std::vector<bgm::BotProfile> ordered;
+            for (const auto& b : cfg.bots) {
+                if (b.id == cfg.activeBot && b.kind != bgm::BotKind::Demo) ordered.push_back(b);
+            }
+            for (const auto& b : cfg.bots) {
+                if (b.id != cfg.activeBot && b.kind != bgm::BotKind::Demo) ordered.push_back(b);
+            }
+            if (!ordered.empty()) {
+                auto luaEsc = [](const std::string& s) {
+                    std::string o;
+                    for (char c : s) {
+                        if (c == '\\' || c == '"') o.push_back('\\');
+                        if (c != '\n' && c != '\r') o.push_back(c);
+                    }
+                    return o;
+                };
+                std::ostringstream bl;
+                bl << "-- Generated from config.ini by blackgrok-mountain --install-addon.\n";
+                bl << "BlackGrokMountainBots = {\n";
+                for (const auto& b : ordered) {
+                    bl << "    { id = \"" << luaEsc(b.id) << "\", name = \"" << luaEsc(b.name) << "\" },\n";
+                }
+                bl << "}\n";
+                writeFile(destDir / "BotList.lua", bl.str());
+            }
         }
     }
 
@@ -749,6 +788,162 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         }
     }
 
+
+    // Discord backend unit tests (offline, mock transport - zero network).
+    {
+        const std::string dcfg =
+            "default_bot = guide\n"
+            "\n"
+            "[discord]\n"
+            "channel_id = 100000000000000001\n"
+            "bot_token_env = BGM_TEST_DISCORD_TOKEN\n"
+            "poll_interval_ms = 500\n"
+            "timeout = 45\n"
+            "\n"
+            "[bot.guide]\n"
+            "name = GuideBot\n"
+            "kind = discord\n"
+            "discord_user_id = <@200000000000000002>\n"
+            "timeout = 30\n"
+            "\n"
+            "[bot.scout]\n"
+            "name = Scout\n"
+            "kind = discord\n"
+            "mention = <@300000000000000003>\n";
+        bgm::AppConfig dc;
+        std::string derr;
+        const bool ok = bgm::parseAppConfig(dcfg, dc, derr);
+        bgm::finalizeConfig(dc);
+        const bgm::BotProfile* guide = nullptr;
+        const bgm::BotProfile* scout = nullptr;
+        for (const auto& b : dc.bots) {
+            if (b.id == "guide") guide = &b;
+            if (b.id == "scout") scout = &b;
+        }
+        check(ok && dc.discord.channelId == "100000000000000001" &&
+                  dc.discord.botTokenEnv == "BGM_TEST_DISCORD_TOKEN" &&
+                  dc.discord.pollIntervalMs == 500 && dc.discord.timeoutSeconds == 45,
+              "discord config: parses [discord] section cleanly");
+        check(guide && guide->kind == bgm::BotKind::Discord &&
+                  guide->discordUserId == "200000000000000002" && guide->timeoutSeconds == 30 &&
+                  scout && scout->discordUserId == "300000000000000003" && dc.activeBot == "guide",
+              "discord config: parses [bot.*] user IDs, mentions, timeouts, and default_bot");
+
+        // Secret file resolution (.env and raw)
+        const fs::path tmpSec = makeTempDir("discord-secret");
+        writeFile(tmpSec / "bot.env", "# comment\nOTHER=1\nDISCORD_BOT_TOKEN=\"fake-token-123\"\n");
+        writeFile(tmpSec / "raw.txt", "raw-token-456\n");
+        check(bgm::resolveSecret("", (tmpSec / "bot.env").string(), "DISCORD_BOT_TOKEN") == "fake-token-123" &&
+                  bgm::resolveSecret("", (tmpSec / "raw.txt").string()) == "raw-token-456",
+              "discord secret resolver: reads .env KEY=VALUE and raw token files");
+        std::error_code ec;
+        fs::remove_all(tmpSec, ec);
+
+        // User ID extraction
+        check(bgm::extractDiscordUserId("12345") == "12345" &&
+                  bgm::extractDiscordUserId("<@12345>") == "12345" &&
+                  bgm::extractDiscordUserId("<@!12345>") == "12345" &&
+                  bgm::extractDiscordUserId("<@&99999>").empty(),
+              "discord: extracts numeric user ID from raw or mention forms");
+
+        // Message formatting & length cap
+        const std::string formatted = bgm::formatDiscordQuestion(
+            "<@200000000000000002>", "abc123", "Where is Mankrik's wife?",
+            "Zone: The Barrens\nCoords: 51.4, 30.2", 1950);
+        check(formatted.find("<@200000000000000002> [BGM#abc123] Where is Mankrik's wife?") == 0 &&
+                  formatted.find("The Barrens") != std::string::npos &&
+                  formatted.size() <= 1950,
+              "discord: formats mention + [BGM#tag] + question + grounding context");
+
+        const std::string longCtx(3000, 'X');
+        const std::string capped = bgm::formatDiscordQuestion("<@2>", "abc123", "Short?", longCtx, 400);
+        check(capped.size() <= 400 && capped.find("[BGM#abc123] Short?") != std::string::npos,
+              "discord: truncates long context cleanly within maxLen");
+
+        // Reply parsing and strict matching
+        const std::string sampleMsgs =
+            "["
+            "{\"id\":\"503\",\"content\":\"[BGM#abc123] South of Crossroads near 49, 50.\","
+            "\"author\":{\"id\":\"200000000000000002\",\"username\":\"GuideBot\",\"bot\":true},"
+            "\"message_reference\":{\"message_id\":\"500\"}},"
+            "{\"id\":\"502\",\"content\":\"[BGM#abc123] Ignore me, wrong bot!\","
+            "\"author\":{\"id\":\"999999999999999999\",\"username\":\"OtherBot\",\"bot\":true},"
+            "\"message_reference\":{\"message_id\":\"500\"}},"
+            "{\"id\":\"501\",\"content\":\"[BGM#ffffff] Answer to a different question.\","
+            "\"author\":{\"id\":\"200000000000000002\",\"username\":\"GuideBot\",\"bot\":true},"
+            "\"message_reference\":{\"message_id\":\"499\"}}"
+            "]";
+        const auto parsedMsgs = bgm::parseDiscordMessages(sampleMsgs);
+        check(parsedMsgs.size() == 3 && parsedMsgs[0].authorId == "200000000000000002" &&
+                  parsedMsgs[0].referencedMessageId == "500",
+              "discord JSON parser: parses message array with author and message_reference");
+
+        const auto match = bgm::matchDiscordReply(parsedMsgs, "200000000000000002", "500", "abc123");
+        check(match.matched && match.messageId == "503" &&
+                  match.text == "South of Crossroads near 49, 50.",
+              "discord matcher: picks target bot reply, ignores other bots/tags, strips [BGM#tag]");
+
+        // Only bystander replied -> must NOT match
+        const std::string onlyOther =
+            "[{\"id\":\"502\",\"content\":\"[BGM#abc123] Bystander reply\","
+            "\"author\":{\"id\":\"999999999999999999\",\"username\":\"Other\",\"bot\":false}}]";
+        check(!bgm::matchDiscordReply(bgm::parseDiscordMessages(onlyOther),
+                                      "200000000000000002", "500", "abc123").matched,
+              "discord matcher: ignores replies from anyone except the chosen bot");
+
+        // End-to-end mock transport: post -> poll 1 (other user) -> poll 2 (target bot)
+        const fs::path tmpTok = makeTempDir("discord-mock");
+        writeFile(tmpTok / "tok", "mock-bot-token\n");
+        bgm::DiscordConfig mockCfg;
+        mockCfg.channelId = "100";
+        mockCfg.botTokenFile = (tmpTok / "tok").string();
+        mockCfg.pollIntervalMs = 300;
+        mockCfg.timeoutSeconds = 5;
+
+        int pollCount = 0;
+        auto mockTransport = [&](const bgm::HttpRequest& req) -> bgm::HttpResponse {
+            bgm::HttpResponse r;
+            r.ok = true;
+            r.status = 200;
+            if (req.method == "POST") {
+                r.body = "{\"id\":\"700\"}";
+            } else {
+                ++pollCount;
+                if (pollCount == 1) {
+                    r.body = "[{\"id\":\"701\",\"content\":\"chatter\",\"author\":{\"id\":\"888\",\"bot\":true}}]";
+                } else {
+                    r.body = "[{\"id\":\"702\",\"content\":\"[BGM#deadbe] Found it at 49, 50.\","
+                             "\"author\":{\"id\":\"200\",\"bot\":true},"
+                             "\"message_reference\":{\"message_id\":\"700\"}}]";
+                }
+            }
+            return r;
+        };
+        const auto askRes = bgm::askDiscordBot(
+            mockCfg, "", "200", "<@200>", "GuideBot", "Where?", "Zone: Barrens",
+            5, "deadbe", mockTransport, [](int) {});
+        check(askRes.ok && !askRes.timedOut && askRes.postedMessageId == "700" &&
+                  askRes.replyMessageId == "702" && askRes.text == "Found it at 49, 50." && pollCount == 2,
+              "discord askDiscordBot: posts question, ignores bystander, returns matched reply");
+
+        // Timeout path
+        auto emptyTransport = [](const bgm::HttpRequest& req) -> bgm::HttpResponse {
+            bgm::HttpResponse r;
+            r.ok = true;
+            r.status = 200;
+            r.body = (req.method == "POST") ? "{\"id\":\"800\"}" : "[]";
+            return r;
+        };
+        const auto timeoutRes = bgm::askDiscordBot(
+            mockCfg, "", "200", "<@200>", "GuideBot", "Hello?", "",
+            1, "112233", emptyTransport, [](int) {});
+        check(!timeoutRes.ok && timeoutRes.timedOut &&
+                  timeoutRes.text.find("Timed out") != std::string::npos,
+              "discord askDiscordBot: reports timeout cleanly when bot does not reply");
+
+        fs::remove_all(tmpTok, ec);
+    }
+
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";
     std::cout << (failures ? "self-test FAILED" : "self-test PASSED") << "\n";
     return failures ? 1 : 0;
@@ -765,7 +960,7 @@ fs::path exeDirectory(const char* argv0) {
 int main(int argc, char** argv) {
     bool version = false, test = false, demo = false, doInstallAddon = false, forceInstall = false;
     bool watchWow = false, doToggle = false;
-    std::string wowRoot, configPath, wowheadQuery;
+    std::string wowRoot, configPath, wowheadQuery, askBot, askQuestion;
     bgm::HudOptions hud;
     hud.exeDir = exeDirectory(argv[0]);
 
@@ -790,12 +985,14 @@ int main(int argc, char** argv) {
             return 0;
         } else if (arg == "--hotkey" && i + 1 < argc) {
             hud.hotkey = argv[++i];
-        } else if ((arg == "--wow-root" || arg == "--config" || arg == "--exit-after" || arg == "--window-pos" || arg == "--wowhead") &&
+        } else if ((arg == "--wow-root" || arg == "--config" || arg == "--exit-after" || arg == "--window-pos" || arg == "--wowhead" || arg == "--bot" || arg == "--ask") &&
                    i + 1 < argc) {
             const std::string value = argv[++i];
             if (arg == "--wow-root") wowRoot = value;
             else if (arg == "--config") configPath = value;
             else if (arg == "--wowhead") wowheadQuery = value;
+            else if (arg == "--bot") askBot = value;
+            else if (arg == "--ask") askQuestion = value;
             else if (arg == "--exit-after") hud.exitAfterSeconds = std::atof(value.c_str());
             else {
                 const auto comma = value.find(',');
@@ -832,6 +1029,61 @@ int main(int argc, char** argv) {
         const bgm::WowheadResult r = bgm::lookupWowhead(wowheadQuery, 5, 10);
         std::cout << bgm::formatWowheadResult(r) << "\n";
         return r.ok ? 0 : 1;
+    }
+
+    if (!askQuestion.empty()) {
+        bgm::AppConfig cfg;
+        std::string cfgErr;
+        const fs::path cfgPath = bgm::findConfigFile(configPath, hud.exeDir);
+        if (!cfgPath.empty()) {
+            if (!bgm::loadAppConfig(cfgPath, cfg, cfgErr)) {
+                std::cerr << "Config error (" << cfgPath.string() << "): " << cfgErr << "\n";
+                return 1;
+            }
+        }
+        bgm::finalizeConfig(cfg);
+        std::string targetId = askBot.empty() ? cfg.activeBot : askBot;
+        auto lc = [](std::string s) {
+            for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        };
+        const bgm::BotProfile* chosen = nullptr;
+        for (const auto& b : cfg.bots) {
+            if (lc(b.id) == lc(targetId) || lc(b.name) == lc(targetId)) {
+                chosen = &b;
+                break;
+            }
+        }
+        if (!chosen) {
+            std::cerr << "Bot not found: " << targetId << "\n";
+            return 1;
+        }
+        bgm::GameContext ctx;
+        const bgm::Discovery d = bgm::discover(wowRoot.empty() ? cfg.wowRoot : wowRoot);
+        if (!d.snapshots.empty()) {
+            const bgm::SnapshotResult sr = bgm::loadSavedVariables(d.snapshots.front());
+            ctx.hasSnapshot = sr.ok;
+            if (sr.ok) ctx.snapshot = sr.snapshot;
+        }
+        bgm::LookupConfig lcfg{cfg.autoWowhead, cfg.ahApiUrl, cfg.armoryUrl, cfg.warcraftlogsUrl, d.foreverDir};
+        const auto t0 = std::chrono::steady_clock::now();
+        bgm::BotWorker worker;
+        const std::uint64_t reqId = worker.ask(*chosen, askQuestion, ctx, lcfg, cfg.discord);
+        std::vector<bgm::BotReply> replies;
+        while (replies.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            worker.collect(replies);
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        for (const auto& r : replies) {
+            if (r.id != reqId) continue;
+            std::cout << "[" << chosen->name << " | " << ms << " ms | " << (r.ok ? "ok" : "error") << "]\n"
+                      << r.text << "\n";
+            return r.ok ? 0 : 1;
+        }
+        return 1;
     }
 
     hud.wowRoot = wowRoot;

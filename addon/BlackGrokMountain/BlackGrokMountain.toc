@@ -2,9 +2,10 @@
 ## Title: BlackGrok Mountain
 ## Notes: Companion addon for the BlackGrok Mountain overlay. Ask a Grok bot from the in-game panel; the answer shows on the HUD.
 ## Author: noblebrown-69
-## Version: 0.5.0
+## Version: 0.6.0
 ## X-License: MIT
 ## SavedVariables: BlackGrokMountainDB
 
 QuestData.lua
+BotList.lua
 BlackGrokMountain.lua

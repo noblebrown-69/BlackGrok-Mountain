@@ -178,6 +178,7 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
     std::string line;
     int lineno = 0;
     BotProfile* section = nullptr;
+    bool inDiscordSection = false;
     while (std::getline(in, line)) {
         ++lineno;
         std::string t = trim(line);
@@ -188,7 +189,10 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             if (t.back() != ']') { error = where + "unterminated section"; return false; }
             const std::string name = trim(t.substr(1, t.size() - 2));
             section = nullptr;
-            if (name.rfind("bot.", 0) == 0 && name.size() > 4) {
+            inDiscordSection = false;
+            if (name == "discord") {
+                inDiscordSection = true;
+            } else if (name.rfind("bot.", 0) == 0 && name.size() > 4) {
                 const std::string id = name.substr(4);
                 auto it = std::find_if(out.bots.begin(), out.bots.end(),
                                        [&](const BotProfile& b) { return b.id == id; });
@@ -226,6 +230,7 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
                 if (k == "demo" || k == "offline") section->kind = BotKind::Demo;
                 else if (k == "openai" || k == "openai-compatible" || k == "local") section->kind = BotKind::OpenAI;
                 else if (k == "webhook") section->kind = BotKind::Webhook;
+                else if (k == "discord") section->kind = BotKind::Discord;
                 else out.warnings.push_back(where + "unknown bot kind '" + value + "'");
             }
             else if (key == "url" || key == "endpoint") section->url = value;
@@ -235,14 +240,39 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             else if (key == "auth_header") section->authHeader = value;
             else if (key == "timeout") section->timeoutSeconds = std::max(1, std::atoi(value.c_str()));
             else if (key == "persona" || key == "system" || key == "system_prompt") section->persona = value;
+            else if (key == "discord_user_id" || key == "user_id" || key == "bot_id") {
+                section->discordUserId = extractDiscordUserId(value);
+                if (section->discordUserId.empty()) section->discordUserId = value;
+            }
+            else if (key == "mention" || key == "discord_mention") {
+                section->discordMention = value;
+                if (section->discordUserId.empty()) section->discordUserId = extractDiscordUserId(value);
+            }
+            else if (key == "channel_id" || key == "discord_channel_id") section->discordChannelId = value;
             else out.warnings.push_back(where + "unknown bot key '" + key + "' ignored");
+            continue;
+        }
+
+        if (inDiscordSection) {
+            if (key == "channel_id") out.discord.channelId = value;
+            else if (key == "bot_token_env" || key == "token_env") out.discord.botTokenEnv = value;
+            else if (key == "bot_token_file" || key == "token_file") out.discord.botTokenFile = value;
+            else if (key == "bot_token_file_key" || key == "token_file_key") out.discord.botTokenFileKey = value;
+            else if (key == "bot_token" || key == "token") out.warnings.push_back(where + "bot_token ignored; use bot_token_env or bot_token_file so tokens never sit in config.ini");
+            else if (key == "webhook_url_env") out.discord.webhookUrlEnv = value;
+            else if (key == "webhook_url_file") out.discord.webhookUrlFile = value;
+            else if (key == "webhook_url") out.warnings.push_back(where + "webhook_url ignored; use webhook_url_env or webhook_url_file so secrets never sit in config.ini");
+            else if (key == "poll_interval_ms" || key == "poll_ms") out.discord.pollIntervalMs = std::clamp(std::atoi(value.c_str()), 300, 10000);
+            else if (key == "timeout") out.discord.timeoutSeconds = std::max(1, std::atoi(value.c_str()));
+            else if (key == "api_base") out.discord.apiBase = value;
+            else out.warnings.push_back(where + "unknown [discord] key '" + key + "' ignored");
             continue;
         }
 
         if (key == "opacity") {
             const float o = std::strtof(value.c_str(), nullptr);
             if (o > 0.0f) out.opacity = std::clamp(o > 1.0f ? o / 100.0f : o, 0.35f, 1.0f);
-        } else if (key == "active_bot" || key == "bot") {
+        } else if (key == "active_bot" || key == "default_bot" || key == "bot") {
             out.activeBot = value;
         } else if (key == "wow_root") {
             out.wowRoot = value;
@@ -343,7 +373,7 @@ void finalizeConfig(AppConfig& cfg) {
         }
         // A [bot.<id>] section that only changes the persona keeps the xAI defaults.
         for (auto& x : cfg.bots) {
-            if (x.id != b.id) continue;
+            if (x.id != b.id || x.kind != BotKind::OpenAI) continue;
             if (x.url.empty()) x.url = b.url;
             if (x.model.empty()) x.model = b.model;
             if (x.apiKeyEnv.empty()) x.apiKeyEnv = b.apiKeyEnv;
@@ -368,7 +398,10 @@ void finalizeConfig(AppConfig& cfg) {
         // Default to the built-in BlackGrok persona so the HUD talks to Grok
         // out of the box; Demo / Offline stays in the picker.
         auto live = std::find_if(cfg.bots.begin(), cfg.bots.end(),
-                                 [](const BotProfile& b) { return b.id == "blackgrok"; });
+                                 [](const BotProfile& b) { return b.kind == BotKind::Discord; });
+        if (live == cfg.bots.end())
+            live = std::find_if(cfg.bots.begin(), cfg.bots.end(),
+                                [](const BotProfile& b) { return b.id == "blackgrok"; });
         if (live == cfg.bots.end())
             live = std::find_if(cfg.bots.begin(), cfg.bots.end(),
                                 [](const BotProfile& b) { return b.kind != BotKind::Demo; });
@@ -627,12 +660,13 @@ BotWorker::~BotWorker() {
 }
 
 std::uint64_t BotWorker::ask(const BotProfile& bot, const std::string& question,
-                             const GameContext& ctx, const LookupConfig& lookupCfg) {
+                             const GameContext& ctx, const LookupConfig& lookupCfg,
+                             const DiscordConfig& discordCfg) {
     std::uint64_t id;
     {
         std::lock_guard<std::mutex> lk(mu_);
         id = nextId_++;
-        jobs_.push_back(Job{id, bot, question, buildContextBlock(ctx), ctx, lookupCfg});
+        jobs_.push_back(Job{id, bot, question, buildContextBlock(ctx), ctx, lookupCfg, discordCfg});
     }
     cv_.notify_one();
     return id;
@@ -673,6 +707,29 @@ void BotWorker::run() {
             std::this_thread::sleep_for(std::chrono::milliseconds(180));
             reply.ok = true;
             reply.text = demoAnswer(job.question, job.ctx);
+        } else if (job.bot.kind == BotKind::Discord) {
+            std::string enrichedCtx = job.contextBlock;
+            if (job.lookupCfg.autoWowhead) {
+                const std::string q = extractLookupQuery(job.question);
+                if (!q.empty()) {
+                    const WowheadResult wh = lookupWowhead(q, 2, 5);
+                    if (wh.ok && !wh.hits.empty()) {
+                        enrichedCtx += "\n[Wowhead Classic references]\n";
+                        for (const auto& h : wh.hits) {
+                            enrichedCtx += "- [" + h.category + " #" + std::to_string(h.id) + "] " +
+                                           h.name + " (" + h.url + ")";
+                            if (!h.summary.empty()) enrichedCtx += ": " + h.summary;
+                            enrichedCtx += "\n";
+                        }
+                    }
+                }
+            }
+            const DiscordAskResult dr = askDiscordBot(
+                job.discordCfg, job.bot.discordChannelId, job.bot.discordUserId,
+                job.bot.discordMention, job.bot.name, job.question, enrichedCtx,
+                job.bot.timeoutSeconds);
+            reply.ok = dr.ok;
+            reply.text = dr.text;
         } else if (job.bot.url.empty()) {
             reply.text = job.bot.name + " has no url in config.ini.";
         } else {

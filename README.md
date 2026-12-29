@@ -297,6 +297,38 @@ is needed. To use vcpkg instead:
 `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
 Pass `-DBGM_FETCH_SDL2=ON` to always build SDL2 from source.
 
+## Connect your own Discord bots (v0.6.0)
+
+BlackGrok Mountain can route your in-game and HUD questions through **any Discord channel** to **any bot that replies there** — whether that's a local Hermes bot, a Grok Bot assistant, or a custom Discord bot of your own. No guild, channel, or bot IDs are hardcoded; everything lives in your local `config.ini`.
+
+If you don't set up Discord at all, the HUD stays completely usable and falls back to the built-in Demo/Offline and OpenAI-compatible API modes.
+
+### Setup in 4 steps
+
+1. **Create or pick a Discord channel** (for example `#blackgrok`), enable Developer Mode in Discord, and copy the **Channel ID**.
+2. **Create a posting/reading identity:**
+   - Create a Discord bot in the [Discord Developer Portal](https://discord.com/developers/applications) (or reuse a utility bot), invite it to your server with **View Channel**, **Send Messages**, and **Read Message History** permissions in that channel, and keep its token in an environment variable (e.g. `BGM_DISCORD_BOT_TOKEN`) or a private local file.
+   - *(Optional)* If you want questions posted under a custom webhook name/avatar, create a channel webhook and reference its URL via `webhook_url_env` or `webhook_url_file`. A bot token is still needed to poll replies back from the channel.
+3. **Allowlist the HUD identity on your target bots:** Most Discord bots ignore messages from other bots or webhooks by default. Allowlist your HUD bot/webhook ID on each bot you want to talk to, and make sure the target bot has **Message Content Intent** enabled.
+4. **Fill in `config.ini`** (see [`config.example.ini`](config.example.ini)):
+   - Add a `[discord]` section with `channel_id` and `bot_token_env` (or `bot_token_file`).
+   - Add one `[bot.<id>]` section per bot with `kind = discord`, `name`, `discord_user_id` (or `mention`), and an optional `timeout`.
+   - Set `active_bot = <id>` (or `default_bot = <id>`) to choose your default bot.
+   - Run `blackgrok-mountain --install-addon --force` to sync your configured bot names into the in-game addon's right-click cycle list (and `/bgm bot <name>`).
+
+### Ready-to-paste AI setup prompts
+
+Want your own AI assistant to wire up your bot or generate your `config.ini`? Copy the ready-to-paste prompts in **[`docs/setup-prompts.md`](docs/setup-prompts.md)** — or click the **`?`** button in the HUD header to copy them directly to your clipboard.
+
+### How reply matching works
+
+- Every question is posted as `<@BOT_USER_ID> [BGM#<tag>] <question>` followed by a compact `[BlackGrok Context]` block (character, zone, coordinates, active quests, and optional Wowhead Classic hits).
+- The HUD polls the channel over REST (`libcurl` on Linux, `WinHTTP` on Windows — no extra dependencies), shows `Waiting for <bot>...`, and **strictly ignores replies from anyone except the chosen bot's `discord_user_id`**.
+- Bots can reply using Discord's native Reply feature or by including `[BGM#<tag>]` in their message.
+- You can also test any configured bot headlessly from the command line:
+  ```bash
+  blackgrok-mountain --bot <id> --ask "Where is Mankrik's wife?"
+  ```
 ## Configuration
 
 ```sh

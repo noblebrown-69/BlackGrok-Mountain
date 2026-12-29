@@ -20,6 +20,7 @@
 #include "backends/imgui_impl_sdl2.h"
 
 #include "bot_router.hpp"
+#include "setup_prompts.hpp"
 #include "combat_log.hpp"
 #include "chat_bridge.hpp"
 #include "saved_vars.hpp"
@@ -225,6 +226,7 @@ struct ChatEntry {
     std::uint64_t requestId = 0;
     std::string badge;
     std::string askPrompt;
+    double pendingSince = 0.0;
 };
 
 // ---- App state -------------------------------------------------------------------
@@ -262,6 +264,9 @@ struct App {
     bool collapsed = false;
     bool contextOpen = false;
     bool showOpacity = false;
+    bool showPrompts = false;
+    int copiedPromptIdx = -1;
+    double promptCopiedUntil = 0.0;
     int expandedW = 560, expandedH = 660;
     bool running = true;
     bool watchWow = false;     // --watch-wow session
@@ -350,15 +355,16 @@ void submit(App& app, const std::string& text) {
     while (first < q.size() && std::isspace(static_cast<unsigned char>(q[first]))) ++first;
     q = q.substr(first);
     if (q.empty()) return;
-    app.chat.push_back({ChatEntry::Who::User, "You", q, false, 0, {}, {}});
-    const std::uint64_t id = app.worker->ask(app.bot(), q, currentContext(app), app.lookupConfig());
+    const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
+    app.chat.push_back({ChatEntry::Who::User, "You", q, false, 0, {}, {}, 0.0});
+    const std::uint64_t id = app.worker->ask(app.bot(), q, currentContext(app), app.lookupConfig(), app.config.discord);
     std::string cmd, arg;
     const std::string speaker = parseSlashCommand(q, cmd, arg)
                                     ? ((cmd == "wowhead" || cmd == "wh" || cmd == "ah" || cmd == "price")
                                            ? "Lookup"
                                            : "Overlay")
                                     : app.bot().name;
-    app.chat.push_back({ChatEntry::Who::Bot, speaker, "", true, id, {}, {}});
+    app.chat.push_back({ChatEntry::Who::Bot, speaker, "", true, id, {}, {}, nowSec});
     app.scrollToBottom = true;
 }
 
@@ -384,9 +390,10 @@ void pollGameChat(App& app) {
         GameQuestion q;
         if (!parseChatLogQuestion(line, own, q)) continue;
         const BotProfile& bot = botForGameQuestion(app, q.bot);
-        app.chat.push_back({ChatEntry::Who::User, "You (in game)", q.question, false, 0, {}, {}});
-        const std::uint64_t id = app.worker->ask(bot, q.question, currentContext(app), app.lookupConfig());
-        app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}});
+        const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
+        app.chat.push_back({ChatEntry::Who::User, "You (in game)", q.question, false, 0, {}, {}, 0.0});
+        const std::uint64_t id = app.worker->ask(bot, q.question, currentContext(app), app.lookupConfig(), app.config.discord);
+        app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}, nowSec});
         app.scrollToBottom = true;
         app.gameQuestionSeen = true;
         app.showForGameQuestion = true;
@@ -509,7 +516,7 @@ void drawHeader(App& app, ImFont* bold) {
     const float gap = 6.0f;
     const float watchW = 68.0f;
     const float pickerW = 130.0f;
-    const float rightW = watchW + pickerW + btn * 3 + gap * 4;
+    const float rightW = watchW + pickerW + btn * 4 + gap * 5;
     ImGui::SameLine();
     ImGui::SetCursorPos(ImVec2(ww - kPad - rightW, (kHeaderH - frameH) * 0.5f));
 
@@ -544,7 +551,7 @@ void drawHeader(App& app, ImFont* bold) {
             const bool sel = static_cast<int>(i) == app.activeBot;
             const BotProfile& b = app.config.bots[i];
             if (ImGui::Selectable(b.name.c_str(), sel)) app.activeBot = static_cast<int>(i);
-            const char* kind = b.kind == BotKind::Demo ? "offline" : b.kind == BotKind::OpenAI ? "openai" : "webhook";
+            const char* kind = b.kind == BotKind::Demo ? "offline" : b.kind == BotKind::Discord ? "discord" : b.kind == BotKind::OpenAI ? "openai" : "webhook";
             ImGui::SameLine();
             ImGui::TextDisabled("  %s", kind);
             if (sel) ImGui::SetItemDefaultFocus();
@@ -552,6 +559,55 @@ void drawHeader(App& app, ImFont* bold) {
         ImGui::EndCombo();
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Session bot");
+
+    ImGui::SameLine(0, gap);
+    {
+        const ImVec2 pBtn = ImGui::GetCursorScreenPos();
+        const bool pressed = ImGui::InvisibleButton("##prompts", ImVec2(btn, btn));
+        const bool hov = ImGui::IsItemHovered();
+        if (hov || app.showPrompts)
+            dl->AddRectFilled(pBtn, ImVec2(pBtn.x + btn, pBtn.y + btn), col(hov ? kPanelHi : kPanel), 6.0f);
+        const ImVec2 qSz = ImGui::CalcTextSize("?");
+        dl->AddText(ImVec2(pBtn.x + (btn - qSz.x) * 0.5f, pBtn.y + (btn - qSz.y) * 0.5f),
+                    col(hov || app.showPrompts ? kGold : kMuted), "?");
+        if (hov) ImGui::SetTooltip("Discord setup prompts (copy-ready)");
+        if (pressed) {
+            app.showPrompts = !app.showPrompts;
+            if (app.showPrompts) ImGui::OpenPopup("##setupPromptsPopup");
+        }
+    }
+    ImGui::SetNextWindowPos(ImVec2(wp.x + std::max(kPad, ww - 400.0f - kPad), wp.y + kHeaderH + 4));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 120.0f), ImVec2(410.0f, 440.0f));
+    if (ImGui::BeginPopup("##setupPromptsPopup")) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
+        ImGui::TextColored(kGold, "Discord Setup Prompts");
+        ImGui::TextDisabled("Paste into your AI assistant (see docs/setup-prompts.md)");
+        ImGui::Separator();
+        const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
+        int idx = 0;
+        for (const auto& sp : kSetupPrompts) {
+            ImGui::PushID(idx);
+            ImGui::TextColored(kText, "%s", sp.title);
+            ImGui::SameLine();
+            const bool justCopied = (app.copiedPromptIdx == idx && nowSec < app.promptCopiedUntil);
+            if (ImGui::SmallButton(justCopied ? "Copied!" : "Copy")) {
+                ImGui::SetClipboardText(sp.body);
+                app.copiedPromptIdx = idx;
+                app.promptCopiedUntil = nowSec + 2.0;
+            }
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 360.0f);
+            ImGui::TextDisabled("%s", sp.subtitle);
+            ImGui::PopTextWrapPos();
+            ImGui::Spacing();
+            ImGui::PopID();
+            ++idx;
+        }
+        ImGui::PopStyleVar();
+        if (!app.showPrompts) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    } else {
+        app.showPrompts = false;
+    }
 
     ImGui::SameLine(0, gap);
     if (iconButton("##opacity", Icon::Drop, "Opacity", app.showOpacity)) {
@@ -782,7 +838,15 @@ void drawAlertCard(const ChatEntry& e, int idx, float rowW, std::string& pending
 void drawBubble(const ChatEntry& e, int idx, float maxWidth, double nowSeconds, double& copiedUntil) {
     const bool user = e.who == ChatEntry::Who::User;
     const float wrap = maxWidth - 24.0f;
-    const char* text = e.pending ? "thinking..." : e.text.c_str();
+    std::string pendingText;
+    if (e.pending) {
+        const int elapsed = e.pendingSince > 0.0 ? std::max(0, static_cast<int>(nowSeconds - e.pendingSince)) : 0;
+        const int dots = (static_cast<int>(nowSeconds * 2.0) % 3) + 1;
+        pendingText = "Waiting for " + (e.speaker.empty() ? std::string("bot") : e.speaker) +
+                      std::string(static_cast<std::size_t>(dots), '.');
+        if (elapsed > 0) pendingText += " (" + std::to_string(elapsed) + "s)";
+    }
+    const char* text = e.pending ? pendingText.c_str() : e.text.c_str();
 
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
     const ImVec2 textSize = ImGui::CalcTextSize(text, nullptr, false, wrap);

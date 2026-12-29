@@ -6,6 +6,7 @@
 //   demo     built-in offline answers (no network)
 //   openai   any OpenAI-compatible /chat/completions endpoint (local or hosted)
 //   webhook  a JSON webhook (for example a Grok Bot routine webhook)
+//   discord  any bot that answers mentions in a configured Discord channel
 
 #include <condition_variable>
 #include <cstdint>
@@ -17,11 +18,12 @@
 #include <vector>
 
 #include "combat_log.hpp"
+#include "discord_client.hpp"
 #include "saved_vars.hpp"
 
 namespace bgm {
 
-enum class BotKind { Demo, OpenAI, Webhook };
+enum class BotKind { Demo, OpenAI, Webhook, Discord };
 
 struct BotProfile {
     std::string id;            // section suffix, e.g. "local"
@@ -33,6 +35,9 @@ struct BotProfile {
     std::string authHeader;    // default: Authorization: Bearer <key>
     int timeoutSeconds = 60;
     std::string persona;       // system prompt for this bot (persona = ... in config.ini)
+    std::string discordUserId;    // Discord bot user ID (digits) for kind = discord
+    std::string discordMention;   // optional explicit mention (<@ID> or <@&ROLE_ID>)
+    std::string discordChannelId; // optional per-bot channel override
 };
 
 struct AppConfig {
@@ -46,6 +51,7 @@ struct AppConfig {
     std::string armoryUrl;
     std::string warcraftlogsUrl;
     std::string hudHotkey;     // show/hide hotkey, default Ctrl+Shift+G
+    DiscordConfig discord;
     std::vector<std::string> warnings;
 };
 
@@ -129,7 +135,8 @@ public:
 
     // Queues a question or slash command; returns its id. Never blocks.
     std::uint64_t ask(const BotProfile& bot, const std::string& question,
-                      const GameContext& ctx, const LookupConfig& lookupCfg = {});
+                      const GameContext& ctx, const LookupConfig& lookupCfg = {},
+                      const DiscordConfig& discordCfg = {});
 
     // Moves finished replies into out. Never blocks.
     void collect(std::vector<BotReply>& out);
@@ -144,6 +151,7 @@ private:
         std::string contextBlock;
         GameContext ctx;
         LookupConfig lookupCfg;
+        DiscordConfig discordCfg;
     };
     void run();
 

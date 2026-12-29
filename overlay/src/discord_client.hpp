@@ -5,8 +5,8 @@
 // grounded with live game + Wowhead context) to a user-configured Discord
 // channel and polls for a reply strictly from that bot's Discord user ID.
 //
-// Works with any bot that answers in a Discord channel (Hermes, Grok Bot,
-// custom bots, etc.). No hardcoded guild, channel, or bot IDs.
+// Works with any bot that answers in a Discord channel.
+// No hardcoded guild, channel, or bot IDs.
 
 #include <cstdint>
 #include <functional>

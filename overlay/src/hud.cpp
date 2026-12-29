@@ -281,7 +281,7 @@ struct App {
     const BotProfile& bot() const { return config.bots[static_cast<std::size_t>(activeBot)]; }
     LookupConfig lookupConfig() const {
         return LookupConfig{config.autoWowhead, config.ahApiUrl, config.armoryUrl,
-                            config.warcraftlogsUrl, foreverDir};
+                            config.warcraftlogsUrl, foreverDir, opts.exeDir};
     }
 };
 
@@ -570,7 +570,7 @@ void drawHeader(App& app, ImFont* bold) {
         const ImVec2 qSz = ImGui::CalcTextSize("?");
         dl->AddText(ImVec2(pBtn.x + (btn - qSz.x) * 0.5f, pBtn.y + (btn - qSz.y) * 0.5f),
                     col(hov || app.showPrompts ? kGold : kMuted), "?");
-        if (hov) ImGui::SetTooltip("Discord setup prompts (copy-ready)");
+        if (hov) ImGui::SetTooltip("Grok Bot setup prompts (copy-ready)");
         if (pressed) {
             app.showPrompts = !app.showPrompts;
             if (app.showPrompts) ImGui::OpenPopup("##setupPromptsPopup");
@@ -580,8 +580,8 @@ void drawHeader(App& app, ImFont* bold) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 120.0f), ImVec2(410.0f, 440.0f));
     if (ImGui::BeginPopup("##setupPromptsPopup")) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
-        ImGui::TextColored(kGold, "Discord Setup Prompts");
-        ImGui::TextDisabled("Paste into your AI assistant (see docs/setup-prompts.md)");
+        ImGui::TextColored(kGold, "Grok Bot Setup Prompts");
+        ImGui::TextDisabled("Paste into your Grok Bot (see docs/setup-prompts.md)");
         ImGui::Separator();
         const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
         int idx = 0;

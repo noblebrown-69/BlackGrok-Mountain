@@ -71,9 +71,8 @@ No source reads game memory, injects code, or sends input.
 ## 4. Bot router
 
 - **Session bot picker.** The user chooses which bot handles the session.
-  - Grok Bots, reached through a webhook routine or the existing chat bridge.
-  - Any local OpenAI-compatible endpoint (for example a local Hermes model
-    server) for fast, offline answers.
+  - Grok Bot assistants, reached over Discord or through a webhook routine.
+  - Optional direct xAI API personas.
 - **Request shape.** Each question carries the user's text plus the current
   context snapshot (character, zone, quests, recent combat events, optional
   screenshot).

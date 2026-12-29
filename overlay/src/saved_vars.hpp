@@ -63,6 +63,17 @@ SnapshotResult parseSavedVariables(const std::string& text);
 // Reads and parses a file (bounded to a few MiB).
 SnapshotResult loadSavedVariables(const std::filesystem::path& file);
 
+// One entry from the companion addon's QuestData.lua (parsed, never executed).
+struct QuestEntry {
+    std::string quest, npc, role, zone, note, source;
+    std::vector<std::string> keywords;
+    bool hasCoords = false;
+    double x = 0.0;
+    double y = 0.0;
+};
+
+bool parseQuestData(const std::string& text, std::vector<QuestEntry>& out);
+
 // "12g 34s 56c"
 std::string formatMoney(long long copper);
 

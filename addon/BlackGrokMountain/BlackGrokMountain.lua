@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.5.0"
+local VERSION = "0.6.1"
 local PREFIX = "|cffd8a657BlackGrok Mountain|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -355,8 +355,20 @@ local statusText
 -- Logs/WoWChatLog.txt, which the desktop HUD tails and sends to the bot.
 function BGM.BotIndex()
     local i = tonumber(db().bot) or 1
+    local saved = db().botId
+    if type(saved) == "string" then
+        for n, b in ipairs(BOTS) do
+            if b.id == saved then return n end
+        end
+        return 1
+    end
     if i < 1 or i > #BOTS then i = 1 end
     return i
+end
+
+local function rememberBot(i)
+    db().bot = i
+    db().botId = BOTS[i] and BOTS[i].id or nil
 end
 
 function BGM.CurrentBot()
@@ -373,7 +385,7 @@ function BGM.SetBots(list)
     else
         BOTS = DEFAULT_BOTS
     end
-    db().bot = 1
+    rememberBot(1)
     return BOTS
 end
 
@@ -383,7 +395,7 @@ function BGM.SelectBot(want)
     local lc = string.lower(want)
     for i, b in ipairs(BOTS) do
         if string.lower(b.id) == lc or string.lower(b.name) == lc then
-            db().bot = i
+            rememberBot(i)
             return BOTS[i]
         end
     end
@@ -391,12 +403,12 @@ function BGM.SelectBot(want)
     local id = lc:gsub("[^%w_%-]", "")
     if id == "" then return BGM.CurrentBot() end
     table.insert(BOTS, { id = id, name = want })
-    db().bot = #BOTS
+    rememberBot(#BOTS)
     return BOTS[#BOTS]
 end
 
 function BGM.CycleBot()
-    db().bot = BGM.BotIndex() % #BOTS + 1
+    rememberBot(BGM.BotIndex() % #BOTS + 1)
     local bot = BGM.CurrentBot()
     if statusText then
         statusText:SetText("Asking |cffd8a657" .. bot.name .. "|r. Press Enter to send; the answer shows on the HUD.")

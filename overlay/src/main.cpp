@@ -1,3 +1,24 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+#include <atomic>
+#include <mutex>
+#include <cctype>
+
 // BlackGrok Mountain overlay.
 //
 // A lightweight, semi-transparent, always-on-top HUD for WoW Forever that
@@ -201,6 +222,145 @@ bool installAddon(const std::string& wowRoot, const fs::path& exeDir, bool force
     return true;
 }
 
+// Loopback-only HTTP server used by the question-routing self-tests.
+class TestHttpServer {
+public:
+#if defined(_WIN32)
+    using Socket = SOCKET;
+#else
+    using Socket = int;
+#endif
+
+    TestHttpServer() {
+#if defined(_WIN32)
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+        winsock_ = true;
+#endif
+        listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (!valid(listener_)) return;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(listener_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 ||
+            ::listen(listener_, 8) != 0)
+            return;
+#if defined(_WIN32)
+        int len = sizeof addr;
+#else
+        socklen_t len = sizeof addr;
+#endif
+        if (::getsockname(listener_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return;
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this] { run(); });
+    }
+
+    ~TestHttpServer() {
+        stop_ = true;
+        if (thread_.joinable()) thread_.join();
+        if (valid(listener_)) closeSocket(listener_);
+#if defined(_WIN32)
+        if (winsock_) WSACleanup();
+#endif
+    }
+    TestHttpServer(const TestHttpServer&) = delete;
+    TestHttpServer& operator=(const TestHttpServer&) = delete;
+
+    bool ok() const { return port_ != 0; }
+    std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+    std::string posted() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return posted_;
+    }
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        posted_.clear();
+    }
+
+private:
+    Socket listener_ = static_cast<Socket>(-1);
+    int port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+    std::mutex mu_;
+    std::string posted_;
+#if defined(_WIN32)
+    bool winsock_ = false;
+#endif
+
+    static bool valid(Socket s) { return s != static_cast<Socket>(-1); }
+    static void closeSocket(Socket s) {
+#if defined(_WIN32)
+        ::closesocket(s);
+#else
+        ::close(s);
+#endif
+    }
+
+    void run() {
+        while (!stop_) {
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(listener_, &set);
+            timeval tv{};
+            tv.tv_usec = 50000;
+            if (::select(static_cast<int>(listener_) + 1, &set, nullptr, nullptr, &tv) <= 0) continue;
+            Socket client = ::accept(listener_, nullptr, nullptr);
+            if (!valid(client)) continue;
+#if defined(_WIN32)
+            DWORD timeout = 2000;
+            ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
+#else
+            timeval timeout{};
+            timeout.tv_sec = 2;
+            ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+#endif
+            std::string request;
+            char buf[4096];
+            std::size_t headerEnd = std::string::npos;
+            std::size_t length = 0;
+            while (!stop_) {
+                const auto n = ::recv(client, buf, sizeof buf, 0);
+                if (n <= 0) break;
+                request.append(buf, static_cast<std::size_t>(n));
+                if (headerEnd == std::string::npos) {
+                    headerEnd = request.find("\r\n\r\n");
+                    if (headerEnd != std::string::npos) {
+                        std::string headers = request.substr(0, headerEnd);
+                        std::transform(headers.begin(), headers.end(), headers.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        const auto cl = headers.find("content-length:");
+                        if (cl != std::string::npos)
+                            length = static_cast<std::size_t>(std::strtoul(headers.c_str() + cl + 15, nullptr, 10));
+                    }
+                }
+                if (headerEnd != std::string::npos && request.size() >= headerEnd + 4 + length) break;
+                if (request.size() > 1024 * 1024) break;
+            }
+            std::string body;
+            if (request.rfind("POST ", 0) == 0) {
+                if (headerEnd != std::string::npos) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    posted_ += request.substr(headerEnd + 4);
+                }
+                body = "{\"id\":\"700\",\"content\":\"Found it.\",\"choices\":[{\"message\":{\"content\":\"Found it.\"}}]}";
+            } else {
+                body = "[{\"id\":\"702\",\"content\":\"Found it.\",\"author\":{\"id\":\"200\",\"bot\":true}}]";
+            }
+            const std::string response =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+#if defined(_WIN32)
+            ::send(client, response.data(), static_cast<int>(response.size()), 0);
+#else
+            ::send(client, response.data(), response.size(), MSG_NOSIGNAL);
+#endif
+            closeSocket(client);
+        }
+    }
+};
+
 int selfTest(const std::string& wowRoot, const std::string& configPath, const fs::path& exeDir) {
     int failures = 0;
     int checks = 0;
@@ -231,10 +391,10 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
             "active_bot = grok\n"
             "\n"
             "[bot.local]\n"
-            "name = Local Hermes\n"
+            "name = Local Test\n"
             "kind = openai\n"
             "url = http://127.0.0.1:11434/v1/chat/completions\n"
-            "model = hermes\n"
+            "model = test-model\n"
             "\n"
             "[bot.grok]\n"
             "name = \"Grok Bot\"\n"
@@ -255,8 +415,8 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         const bgm::BotProfile* grok = find("grok");
         check(parsed && c3.bots.size() == 6 && find("demo") != nullptr && find("blackgrok") != nullptr,
               "config parser reads multi-bot profiles and adds Demo / Offline");
-        check(local && local->kind == bgm::BotKind::OpenAI && local->name == "Local Hermes" &&
-                  local->model == "hermes" && local->url.find("11434") != std::string::npos,
+        check(local && local->kind == bgm::BotKind::OpenAI && local->name == "Local Test" &&
+                  local->model == "test-model" && local->url.find("11434") != std::string::npos,
               "openai-compatible profile fields");
         check(grok && grok->kind == bgm::BotKind::Webhook && grok->name == "Grok Bot" &&
                   grok->apiKeyEnv == "BGM_GROK_WEBHOOK_KEY" && grok->timeoutSeconds == 30,
@@ -474,9 +634,9 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
 
         bgm::BotProfile openai;
         openai.kind = bgm::BotKind::OpenAI;
-        openai.model = "hermes";
+        openai.model = "test-model";
         const std::string body = bgm::buildRequestBody(openai, "Where is \"Mankrik's wife\"?\n", block);
-        check(body.find("\"model\":\"hermes\"") != std::string::npos &&
+        check(body.find("\"model\":\"test-model\"") != std::string::npos &&
                   body.find("\\\"Mankrik's wife\\\"") != std::string::npos &&
                   body.find("\"role\":\"user\"") != std::string::npos,
               "openai request body escapes the question as JSON");
@@ -944,6 +1104,156 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         fs::remove_all(tmpTok, ec);
     }
 
+    // Bundled quest/NPC references attached to bot questions.
+    {
+        const fs::path src = findAddonSource(exeDir);
+        std::string dataText;
+        if (!src.empty()) {
+            std::ifstream in(src / "QuestData.lua", std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            dataText = ss.str();
+        } else {
+            dataText = R"lua(BlackGrokMountainQuestData = {
+                { quest = "Lost in Battle", npc = "Mankrik", role = "giver", zone = "The Barrens",
+                  x = 52.0, y = 31.4, keywords = { "mankrik's wife", "wife" },
+                  source = "https://www.wowhead.com/classic/npc=3432/mankrik" },
+                { quest = "Lost in Battle", npc = "Beaten Corpse (Mankrik's wife)", role = "objective",
+                  zone = "The Barrens", x = 49.2, y = 50.4, keywords = { "mankrik", "mankrik's wife", "wife" },
+                  source = "https://www.wowhead.com/classic/npc=10668/beaten-corpse" },
+                { quest = "A Threat Within", npc = "Deputy Willem", zone = "Elwynn Forest",
+                  x = 48.2, y = 42.8, source = "https://www.wowhead.com/classic/npc=823/deputy-willem" },
+            })lua";
+        }
+        std::vector<bgm::QuestEntry> data;
+        const bool parsed = bgm::parseQuestData(dataText, data);
+        check(parsed && data.size() >= 3 && (src.empty() || data.size() == 6),
+              "quest references: parses the addon's QuestData.lua");
+
+        const std::string wife = bgm::matchQuestReferences(data, "Where is Mankrik's wife?");
+        const std::string corpse =
+            "- Beaten Corpse (Mankrik's wife) [Lost in Battle, objective]: The Barrens 49.2, 50.4"
+            " | source: https://www.wowhead.com/classic/npc=10668/beaten-corpse";
+        check(wife.find(corpse) != std::string::npos && wife.find(corpse) < wife.find("- Mankrik ["),
+              "quest references: Mankrik's wife ranks the Beaten Corpse first with zone, coordinates and source");
+        check(bgm::matchQuestReferences(data, "where is MANKRIKS WIFE") == wife &&
+                  bgm::matchQuestReferences(data, "Where is Mankrik\xE2\x80\x99s wife?") == wife,
+              "quest references: ignores case and apostrophe variants");
+        const std::string deputy = bgm::matchQuestReferences(data, "Who is Deputy Willem?");
+        check(deputy.find("Deputy Willem") != std::string::npos &&
+                  deputy.find("Elwynn Forest 48.2, 42.8") != std::string::npos &&
+                  deputy.find("Mankrik") == std::string::npos &&
+                  (src.empty() || bgm::matchQuestReferences(data, "A Threat Within").find("Marshal McBride") != std::string::npos),
+              "quest references: matches NPC names and quest names");
+        const std::string unknown = bgm::matchQuestReferences(data, "Hello, how are you?");
+        check(unknown == "[Bundled quest and NPC references]\nNo matching entries.\n" &&
+                  bgm::matchQuestReferences(data, "What about Oxenfords?") == unknown,
+              "quest references: unmatched questions do not attach unrelated locations");
+
+        std::vector<bgm::QuestEntry> custom;
+        const bool customOk = bgm::parseQuestData(
+            "-- QuestData\nBlackGrokMountainQuestData = {\n"
+            " { npc = 'Captain O\\'Neil', zone = \"Durotar\", x = 0, y = 12.5 },\n}\n", custom);
+        check(customOk && custom.size() == 1 &&
+                  bgm::matchQuestReferences(custom, "captain").find("Durotar 0.0, 12.5") != std::string::npos &&
+                  !bgm::parseQuestData("BlackGrokMountainQuestData = { { npc = ", custom) && custom.empty(),
+              "quest references: handles escaped names and malformed data");
+
+        const fs::path tmp = makeTempDir("quest-refs");
+        const fs::path forever = tmp / "_forever_";
+        const fs::path installed = forever / "Interface" / "AddOns" / "BlackGrokMountain";
+        const fs::path repo = tmp / "repo";
+        fs::create_directories(installed);
+        fs::create_directories(repo / "addon" / "BlackGrokMountain");
+        fs::create_directories(repo / "bin");
+        writeFile(repo / "addon" / "BlackGrokMountain" / "QuestData.lua", dataText);
+
+        bgm::LookupConfig lc;
+        lc.autoWowhead = false;
+        lc.foreverDir = forever;
+        lc.exeDir = repo / "bin";
+        check(bgm::loadQuestData(lc).size() == data.size(),
+              "quest references: falls back to the repository copy beside the executable");
+        writeFile(installed / "QuestData.lua",
+                  "BlackGrokMountainQuestData = { { npc = \"Installed Test NPC\", zone = \"Durotar\", x = 1, y = 2 } }\n");
+        const auto installedData = bgm::loadQuestData(lc);
+        check(installedData.size() == 1 && installedData.front().npc == "Installed Test NPC",
+              "quest references: prefers the installed addon's QuestData.lua");
+        writeFile(installed / "QuestData.lua", "BlackGrokMountainQuestData = {");
+        check(bgm::loadQuestData(lc).size() == data.size(),
+              "quest references: falls back when the installed data is malformed");
+        writeFile(installed / "QuestData.lua", dataText);
+
+        bgm::GameContext longContext;
+        longContext.hasSnapshot = true;
+        longContext.snapshot.valid = true;
+        for (int i = 0; i < 60; ++i) {
+            bgm::Quest q;
+            q.title = "A long active quest title used to fill the context " + std::to_string(i);
+            longContext.snapshot.quests.push_back(q);
+        }
+        const std::string capped = bgm::formatDiscordQuestion(
+            "<@200>", "abc123", "Where is Mankrik's wife?", wife + "\n" + bgm::buildContextBlock(longContext), 1950);
+        check(capped.size() <= 1950 && capped.find(corpse) != std::string::npos,
+              "quest references: coordinates survive Discord's message length limit");
+
+        // Send through the real worker to a loopback server, covering Discord,
+        // OpenAI-compatible and webhook backends without contacting Discord.
+        TestHttpServer server;
+        check(server.ok(), "quest references: starts a local mock server");
+        if (server.ok()) {
+            const std::string token = (tmp / "mock-token").string();
+            writeFile(token, "mock-token\n");
+            bgm::DiscordConfig dc;
+            dc.channelId = "100";
+            dc.botTokenFile = token;
+            dc.pollIntervalMs = 10;
+            dc.timeoutSeconds = 5;
+            dc.apiBase = server.url();
+
+            const bgm::BotKind kinds[] = {bgm::BotKind::Discord, bgm::BotKind::OpenAI, bgm::BotKind::Webhook};
+            const char* names[] = {"Discord", "OpenAI-compatible", "webhook"};
+            for (std::size_t i = 0; i < 3; ++i) {
+                server.clear();
+                bgm::BotProfile bot;
+                bot.id = "mock";
+                bot.name = "Mock";
+                bot.kind = kinds[i];
+                bot.discordUserId = "200";
+                bot.url = server.url() + "/answer";
+                bot.timeoutSeconds = 5;
+                bgm::BotWorker worker;
+                worker.ask(bot, "Where is Mankrik's wife?", bgm::GameContext{}, lc, dc);
+                std::vector<bgm::BotReply> replies;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+                while (replies.empty() && std::chrono::steady_clock::now() < deadline) {
+                    worker.collect(replies);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                const std::string posted = server.posted();
+                check(posted.find("[Bundled quest and NPC references]") != std::string::npos &&
+                          posted.find("Beaten Corpse") != std::string::npos &&
+                          posted.find("49.2, 50.4") != std::string::npos &&
+                          posted.find("wowhead.com/classic/npc=10668/beaten-corpse") != std::string::npos,
+                      std::string("quest references: worker sends matching locations to ") + names[i]);
+            }
+        }
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+    }
+
+    {
+        bgm::AppConfig only;
+        std::string err;
+        const bool parsed = bgm::parseAppConfig(
+            "builtin_bots = false\ndefault_bot = guide\n[bot.guide]\nname = Guide\nkind = discord\ndiscord_user_id = 200\n",
+            only, err);
+        bgm::finalizeConfig(only);
+        check(parsed && only.bots.size() == 2 && only.activeBot == "guide" &&
+                  only.bots[0].kind == bgm::BotKind::Demo && only.bots[1].id == "guide",
+              "config: builtin_bots = false keeps only configured bots and Demo / Offline");
+    }
+
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";
     std::cout << (failures ? "self-test FAILED" : "self-test PASSED") << "\n";
     return failures ? 1 : 0;
@@ -1065,7 +1375,7 @@ int main(int argc, char** argv) {
             ctx.hasSnapshot = sr.ok;
             if (sr.ok) ctx.snapshot = sr.snapshot;
         }
-        bgm::LookupConfig lcfg{cfg.autoWowhead, cfg.ahApiUrl, cfg.armoryUrl, cfg.warcraftlogsUrl, d.foreverDir};
+        bgm::LookupConfig lcfg{cfg.autoWowhead, cfg.ahApiUrl, cfg.armoryUrl, cfg.warcraftlogsUrl, d.foreverDir, hud.exeDir};
         const auto t0 = std::chrono::steady_clock::now();
         bgm::BotWorker worker;
         const std::uint64_t reqId = worker.ask(*chosen, askQuestion, ctx, lcfg, cfg.discord);

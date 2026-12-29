@@ -5,14 +5,19 @@ A lightweight, semi-transparent, cross-platform heads-up AI companion overlay fo
 Lua addon.
 
 The overlay is a movable, slightly transparent window that sits above the game.
-Pick one of your Grok Bots (or a local model) for the session, and let it follow
+Pick one of your Grok Bot assistants for the session, and let it follow
 along: it can point you toward quest mobs, answer "Hey, where's Mankrik's wife?",
 and look things up on Wowhead, the Armory, combat logs, and the Auction House.
+
+BlackGrok Mountain is built for Grok Bot assistants, which you reach over
+Discord and which can keep their own memory and personality.
+
+A sister Hermes addon is planned.
 
 Ships as a single **Linux AppImage** and a single **portable Windows `.exe`**,
 built from the same C++20 source.
 
-> **Status: v0.5.0.** Questions typed in the in-game panel now reach a real Grok bot through the chat log, and the answer appears on the desktop HUD. The HUD talks to xAI by default (built-in personas **BlackGrok**, **Donald**, and **Ultron**, key read from `XAI_API_KEY`). Both minimap buttons sit on the edge of the minimap ring, right-click no longer hides the BlackGrok button, and the in-game panel is see-through like the chat window.
+> **Status: v0.6.1.** Questions typed in the in-game panel reach your Grok Bot assistants through the chat log and Discord, and the answer appears on the desktop HUD. Each question attaches matching bundled quest and NPC locations along with Wowhead lookups. Both minimap buttons sit on the edge of the minimap ring, right-click switches bots, and the in-game panel is see-through like the chat window.
 >
 > **v0.4.0.** Adds an in-game Grok minimap button and quest panel to the companion addon, plus a `--watch-wow` auto-start mode with a global show/hide hotkey (**Ctrl+Shift+G**).
 >
@@ -115,7 +120,9 @@ Quest data lives in `addon/BlackGrokMountain/QuestData.lua`, separate from the
 addon logic, with its format documented at the top of the file. The starter set
 is small; every coordinate was checked against the map pins on the matching
 Wowhead Classic NPC page, and each entry cites its source. Add entries by
-copying an existing block. The data is original work under this repository's
+copying an existing block. The HUD attaches matching entries to every question
+sent to a bot. It reads the installed addon's `QuestData.lua`, falling back to
+the copy shipped beside the executable or in the repository. The data is original work under this repository's
 MIT license and does not include Questie or other GPL databases.
 
 The addon only uses the game's UI API. It cannot start programs or open network
@@ -297,9 +304,9 @@ is needed. To use vcpkg instead:
 `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
 Pass `-DBGM_FETCH_SDL2=ON` to always build SDL2 from source.
 
-## Connect your own Discord bots (v0.6.0)
+## Connect your own Grok Bot assistants over Discord (v0.6.0)
 
-BlackGrok Mountain can route your in-game and HUD questions through **any Discord channel** to **any bot that replies there** — whether that's a local Hermes bot, a Grok Bot assistant, or a custom Discord bot of your own. No guild, channel, or bot IDs are hardcoded; everything lives in your local `config.ini`.
+BlackGrok Mountain routes your in-game and HUD questions through **your Discord channel** to **your Grok Bot assistants**, preserving each assistant's memory and personality. Connect each assistant to a Discord bot that answers mentions in that channel. No guild, channel, or bot IDs are hardcoded; everything lives in your local `config.ini`.
 
 If you don't set up Discord at all, the HUD stays completely usable and falls back to the built-in Demo/Offline and OpenAI-compatible API modes.
 
@@ -316,13 +323,13 @@ If you don't set up Discord at all, the HUD stays completely usable and falls ba
    - Set `active_bot = <id>` (or `default_bot = <id>`) to choose your default bot.
    - Run `blackgrok-mountain --install-addon --force` to sync your configured bot names into the in-game addon's right-click cycle list (and `/bgm bot <name>`).
 
-### Ready-to-paste AI setup prompts
+### Ready-to-paste Grok Bot setup prompts
 
-Want your own AI assistant to wire up your bot or generate your `config.ini`? Copy the ready-to-paste prompts in **[`docs/setup-prompts.md`](docs/setup-prompts.md)** — or click the **`?`** button in the HUD header to copy them directly to your clipboard.
+Want your own Grok Bot to connect itself or generate your `config.ini`? Copy the ready-to-paste prompts in **[`docs/setup-prompts.md`](docs/setup-prompts.md)** — or click the **`?`** button in the HUD header to copy them directly to your clipboard.
 
 ### How reply matching works
 
-- Every question is posted as `<@BOT_USER_ID> [BGM#<tag>] <question>` followed by a compact `[BlackGrok Context]` block (character, zone, coordinates, active quests, and optional Wowhead Classic hits).
+- Every question is posted as `<@BOT_USER_ID> [BGM#<tag>] <question>` followed by a `[Bundled quest and NPC references]` block (matching names, zones, coordinates, and sources), the live game context (character, zone, coordinates, and active quests), and optional Wowhead Classic hits.
 - The HUD polls the channel over REST (`libcurl` on Linux, `WinHTTP` on Windows — no extra dependencies), shows `Waiting for <bot>...`, and **strictly ignores replies from anyone except the chosen bot's `discord_user_id`**.
 - Bots can reply using Discord's native Reply feature or by including `[BGM#<tag>]` in their message.
 - You can also test any configured bot headlessly from the command line:
@@ -345,22 +352,22 @@ Each bot is a `[bot.<id>]` section:
 | Key | Meaning |
 | --- | --- |
 | `name` | Display name in the bot picker. |
-| `kind` | `openai` (any OpenAI-compatible `/chat/completions` endpoint), `webhook` (JSON webhook, e.g. a Grok Bot routine), or `demo`. |
+| `kind` | `discord` (a Grok Bot assistant reached over Discord), `openai` (any OpenAI-compatible `/chat/completions` endpoint), `webhook` (JSON webhook, e.g. a Grok Bot routine), or `demo`. |
 | `url` | Endpoint URL. |
 | `model` | Model name for `openai` endpoints. |
 | `api_key_env` | Name of an environment variable holding the key. Keys are never stored in the file or the repository. |
 | `auth_header` | Optional header name for the key (default `Authorization: Bearer <key>`). |
 | `timeout` | Request timeout in seconds (default 60). |
 
-Global keys: `opacity`, `active_bot`, `wow_root`, `watch_mode`, `auto_wowhead`, `ah_api_url`, `armory_url`, `warcraftlogs_url`, `hud_hotkey` (default `Ctrl+Shift+G`).
+Global keys: `opacity`, `active_bot`, `wow_root`, `watch_mode`, `auto_wowhead`, `builtin_bots`, `ah_api_url`, `armory_url`, `warcraftlogs_url`, `hud_hotkey` (default `Ctrl+Shift+G`).
 
 Every question carries a compact context block: character, level, class, zone,
 coordinates, active quests, and recent combat events.
 
-**Privacy:** because every question attaches live character/zone/quest/combat
-context, pointing the overlay at a local OpenAI-compatible endpoint keeps all
-game context on your machine, whereas a cloud or Grok Bot endpoint sends that
-context off-box.
+**Privacy:** every question attaches live character/zone/quest/combat context.
+Asking a Grok Bot assistant over Discord sends that context to your Discord
+channel and to that assistant, so use a private channel. The optional xAI API
+also sends it off-box.
 
 `watch_mode` is `false` by default (opt-in). Set `watch_mode = true` to enable
 proactive Watch alerts at startup.

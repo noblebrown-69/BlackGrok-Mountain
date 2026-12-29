@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(blackgrok-mountain VERSION 0.6.0 LANGUAGES CXX)
+project(blackgrok-mountain VERSION 0.6.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -80,7 +80,7 @@ target_link_libraries(blackgrok-mountain PRIVATE bgm_imgui OpenGL::GL)
 # ---- HTTP: libcurl on Linux, WinHTTP (system DLL) on Windows -----------------
 if(WIN32)
     target_compile_definitions(blackgrok-mountain PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS SDL_MAIN_HANDLED)
-    target_link_libraries(blackgrok-mountain PRIVATE winhttp)
+    target_link_libraries(blackgrok-mountain PRIVATE winhttp ws2_32)
     # Static runtime keeps the portable .exe free of redistributable DLLs.
     set_property(TARGET blackgrok-mountain bgm_imgui PROPERTY
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

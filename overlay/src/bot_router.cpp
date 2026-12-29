@@ -280,6 +280,8 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             out.watchMode = parseBool(value, out.watchMode);
         } else if (key == "auto_wowhead") {
             out.autoWowhead = parseBool(value, out.autoWowhead);
+        } else if (key == "builtin_bots") {
+            out.builtinBots = parseBool(value, out.builtinBots);
         } else if (key == "ah_api_url") {
             out.ahApiUrl = value;
         } else if (key == "armory_url") {
@@ -364,7 +366,8 @@ const std::vector<BotProfile>& builtinGrokBots() {
 }
 
 void finalizeConfig(AppConfig& cfg) {
-    for (const auto& b : builtinGrokBots()) {
+    const std::vector<BotProfile> none;
+    for (const auto& b : cfg.builtinBots ? builtinGrokBots() : none) {
         const bool have = std::any_of(cfg.bots.begin(), cfg.bots.end(),
                                       [&](const BotProfile& x) { return x.id == b.id; });
         if (!have) {
@@ -496,6 +499,200 @@ bool runSlashCommand(const std::string& input, const GameContext& ctx,
     okOut = false;
     replyOut = "Unknown command /" + cmd + ". Type /help for available commands.";
     return true;
+}
+
+namespace {
+
+std::vector<std::string> questWords(std::string text) {
+    // Normalize typographic apostrophes, then drop apostrophes entirely so
+    // "Mankrik's", "Mankrik’s" and "Mankriks" all become "mankriks".
+    for (const char* apostrophe : {"\xE2\x80\x99", "\xE2\x80\x98"}) {
+        std::size_t pos = 0;
+        while ((pos = text.find(apostrophe, pos)) != std::string::npos) text.erase(pos, 3);
+    }
+    std::vector<std::string> out;
+    std::string word;
+    auto flush = [&] {
+        if (!word.empty()) out.push_back(std::move(word));
+        word.clear();
+    };
+    for (unsigned char c : text) {
+        if (c == '\'') continue;
+        if (std::isalnum(c) || c >= 0x80) word.push_back(static_cast<char>(std::tolower(c)));
+        else flush();
+    }
+    flush();
+    return out;
+}
+
+bool questStopWord(const std::string& w) {
+    static const char* const stops[] = {
+        "a", "an", "the", "and", "or", "is", "are", "am", "was", "were", "be",
+        "where", "wheres", "who", "whos", "what", "whats", "which", "when", "why",
+        "how", "do", "does", "did", "can", "could", "would", "should", "will",
+        "i", "me", "my", "you", "your", "we", "it", "its", "this", "that", "these",
+        "to", "in", "on", "at", "of", "for", "from", "with", "about", "by", "as",
+        "find", "found", "get", "go", "tell", "show", "help", "please", "hey", "hi",
+        "hello", "there", "here", "location", "located", "locate", "coords",
+        "coordinates", "quest", "quests", "npc", "know", "any", "some", "his",
+        "her", "he", "she", "they", "them", "s"
+    };
+    for (const char* s : stops)
+        if (w == s) return true;
+    return false;
+}
+
+bool sameQuestWord(const std::string& a, const std::string& b) {
+    if (a == b) return true;
+    // Simple possessives and plurals: Mankrik / Mankrik's, raptor / raptors.
+    if (a.size() >= 3 && b.size() == a.size() + 1 && b.back() == 's' && b.compare(0, a.size(), a) == 0)
+        return true;
+    if (b.size() >= 3 && a.size() == b.size() + 1 && a.back() == 's' && a.compare(0, b.size(), b) == 0)
+        return true;
+    return false;
+}
+
+bool hasQuestWord(const std::vector<std::string>& words, const std::string& w) {
+    for (const auto& x : words)
+        if (sameQuestWord(x, w)) return true;
+    return false;
+}
+
+std::string joinQuestWords(const std::vector<std::string>& words) {
+    std::string out = " ";
+    for (const auto& w : words) out += w + " ";
+    return out;
+}
+
+std::string questLine(std::string s) {
+    for (char& c : s)
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    return s;
+}
+
+}  // namespace
+
+std::string matchQuestReferences(const std::vector<QuestEntry>& data, const std::string& question) {
+    const std::vector<std::string> all = questWords(question);
+    const std::string phrase = joinQuestWords(all);
+    std::vector<std::string> query;
+    for (const auto& w : all) {
+        if (questStopWord(w)) continue;
+        if (std::find(query.begin(), query.end(), w) == query.end()) query.push_back(w);
+    }
+
+    struct Match {
+        std::size_t index;
+        int score;
+    };
+    std::vector<Match> matches;
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        const QuestEntry& e = data[i];
+        const auto npc = questWords(e.npc);
+        const auto quest = questWords(e.quest);
+        const auto zone = questWords(e.zone);
+        const auto note = questWords(e.note);
+        std::vector<std::string> keywords;
+        for (const auto& k : e.keywords) {
+            auto kw = questWords(k);
+            keywords.insert(keywords.end(), kw.begin(), kw.end());
+        }
+        int score = 0;
+        for (const auto& w : query) {
+            if (hasQuestWord(npc, w)) score += 6;
+            else if (hasQuestWord(quest, w)) score += 5;
+            else if (hasQuestWord(keywords, w)) score += 4;
+            else if (hasQuestWord(zone, w)) score += 2;
+            else if (hasQuestWord(note, w)) score += 1;
+        }
+        if (score > 0) {
+            // Exact multiword phrases distinguish an objective from its giver.
+            std::vector<std::string> phrases = e.keywords;
+            phrases.push_back(e.quest);
+            phrases.push_back(e.npc);
+            int best = 0;
+            for (const auto& p : phrases) {
+                const auto pw = questWords(p);
+                if (pw.size() >= 2 && phrase.find(joinQuestWords(pw)) != std::string::npos)
+                    best = std::max(best, 4 * static_cast<int>(pw.size()));
+            }
+            score += best;
+            matches.push_back(Match{i, score});
+        }
+    }
+    std::stable_sort(matches.begin(), matches.end(),
+                     [](const Match& a, const Match& b) { return a.score > b.score; });
+
+    std::string out = "[Bundled quest and NPC references]\n";
+    if (matches.empty()) return out + "No matching entries.\n";
+
+    const int best = matches.front().score;
+    std::size_t count = 0;
+    for (const auto& match : matches) {
+        // Drop weak incidental matches when a much better one exists.
+        if (count == 3 || match.score * 2 < best) break;
+        const QuestEntry& e = data[match.index];
+        std::string line = "- " + questLine(e.npc.empty() ? e.quest : e.npc);
+        if (!e.npc.empty() && !e.quest.empty()) {
+            line += " [" + questLine(e.quest);
+            if (!e.role.empty()) line += ", " + questLine(e.role);
+            line += "]";
+        }
+        line += ": " + (e.zone.empty() ? std::string("unknown zone") : questLine(e.zone));
+        if (e.hasCoords) {
+            char buf[64];
+            std::snprintf(buf, sizeof buf, " %.1f, %.1f", e.x, e.y);
+            line += buf;
+        }
+        line += " | source: " + (e.source.empty() ? std::string("QuestData.lua") : questLine(e.source));
+        line += "\n";
+        // Keep room in Discord's message limit for the game context and Wowhead.
+        if (out.size() + line.size() > 900) {
+            if (count == 0 && !e.source.empty()) {
+                QuestEntry shorter = e;
+                shorter.source.clear();
+                std::string fallback = matchQuestReferences({shorter}, question);
+                if (fallback.size() <= 900) return fallback;
+            }
+            continue;
+        }
+        out += line;
+        ++count;
+    }
+    return out;
+}
+
+std::vector<QuestEntry> loadQuestData(const LookupConfig& lookupCfg) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> candidates;
+    if (!lookupCfg.foreverDir.empty())
+        candidates.push_back(lookupCfg.foreverDir / "Interface" / "AddOns" / "BlackGrokMountain" / "QuestData.lua");
+
+    std::vector<fs::path> bases;
+    if (!lookupCfg.exeDir.empty()) {
+        bases.push_back(lookupCfg.exeDir);
+        bases.push_back(lookupCfg.exeDir.parent_path());
+        bases.push_back(lookupCfg.exeDir.parent_path().parent_path());
+        bases.push_back(lookupCfg.exeDir.parent_path() / "share" / "blackgrok-mountain");
+    }
+    bases.push_back(fs::current_path(ec));
+    for (const auto& b : bases)
+        candidates.push_back(b / "addon" / "BlackGrokMountain" / "QuestData.lua");
+
+    for (const auto& file : candidates) {
+        ec.clear();
+        if (!fs::is_regular_file(file, ec)) continue;
+        const auto size = fs::file_size(file, ec);
+        if (ec || size > 8u * 1024u * 1024u) continue;
+        std::ifstream in(file, std::ios::binary);
+        if (!in) continue;
+        std::string text(static_cast<std::size_t>(size), '\0');
+        in.read(text.data(), static_cast<std::streamsize>(text.size()));
+        std::vector<QuestEntry> data;
+        if (parseQuestData(text, data)) return data;
+    }
+    return {};
 }
 
 std::string buildContextBlock(const GameContext& ctx) {
@@ -708,7 +905,7 @@ void BotWorker::run() {
             reply.ok = true;
             reply.text = demoAnswer(job.question, job.ctx);
         } else if (job.bot.kind == BotKind::Discord) {
-            std::string enrichedCtx = job.contextBlock;
+            std::string enrichedCtx = matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;
             if (job.lookupCfg.autoWowhead) {
                 const std::string q = extractLookupQuery(job.question);
                 if (!q.empty()) {
@@ -734,7 +931,7 @@ void BotWorker::run() {
             reply.text = job.bot.name + " has no url in config.ini.";
         } else {
             // Optional Wowhead context enrichment for live bots.
-            std::string enrichedCtx = job.contextBlock;
+            std::string enrichedCtx = matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;
             if (job.lookupCfg.autoWowhead) {
                 const std::string q = extractLookupQuery(job.question);
                 if (!q.empty()) {

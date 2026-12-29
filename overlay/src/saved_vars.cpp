@@ -37,8 +37,7 @@ public:
     explicit Parser(const std::string& s) : s_(s) {}
 
     // Finds "BlackGrokMountainDB = {" at a statement boundary and parses it.
-    bool parseRoot(Value& out, std::string& error) {
-        static const std::string kName = "BlackGrokMountainDB";
+    bool parseRoot(Value& out, std::string& error, const std::string& kName = "BlackGrokMountainDB") {
         std::size_t pos = 0;
         while ((pos = s_.find(kName, pos)) != std::string::npos) {
             const bool boundary = pos == 0 || !(std::isalnum(static_cast<unsigned char>(s_[pos - 1])) ||
@@ -283,6 +282,40 @@ SnapshotResult parseSavedVariables(const std::string& text) {
     }
     r.ok = true;
     return r;
+}
+
+bool parseQuestData(const std::string& text, std::vector<QuestEntry>& out) {
+    out.clear();
+    if (text.size() > kMaxFileBytes) return false;
+    Parser p(text);
+    Value root;
+    std::string error;
+    if (!p.parseRoot(root, error, "BlackGrokMountainQuestData") || root.type != Value::Type::Table)
+        return false;
+    for (const auto& [key, item] : root.table) {
+        if (item.type != Value::Type::Table) continue;
+        QuestEntry e;
+        e.quest = str(item.get("quest"));
+        e.npc = str(item.get("npc"));
+        e.role = str(item.get("role"));
+        e.zone = str(item.get("zone"));
+        e.note = str(item.get("note"));
+        e.source = str(item.get("source"));
+        const Value* x = item.get("x");
+        const Value* y = item.get("y");
+        if (x && y && x->type == Value::Type::Number && y->type == Value::Type::Number &&
+            std::isfinite(x->num) && std::isfinite(y->num)) {
+            e.hasCoords = true;
+            e.x = x->num;
+            e.y = y->num;
+        }
+        if (const Value* k = item.get("keywords"); k && k->type == Value::Type::Table) {
+            for (const auto& [index, word] : k->table)
+                if (word.type == Value::Type::String) e.keywords.push_back(word.str);
+        }
+        if (!e.quest.empty() || !e.npc.empty()) out.push_back(std::move(e));
+    }
+    return true;
 }
 
 SnapshotResult loadSavedVariables(const std::filesystem::path& file) {

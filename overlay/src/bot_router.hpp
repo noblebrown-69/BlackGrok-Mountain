@@ -47,6 +47,7 @@ struct AppConfig {
     std::string wowRoot;
     bool watchMode = false;    // opt-in proactive Watch; off by default
     bool autoWowhead = true;
+    bool builtinBots = true;
     std::string ahApiUrl;
     std::string armoryUrl;
     std::string warcraftlogsUrl;
@@ -61,6 +62,7 @@ struct LookupConfig {
     std::string armoryUrl;
     std::string warcraftlogsUrl;
     std::filesystem::path foreverDir;
+    std::filesystem::path exeDir;
 };
 
 // Parses config text. Supports global "key = value" lines and [bot.<id>]
@@ -104,6 +106,13 @@ std::string slashHelpText();
 bool runSlashCommand(const std::string& input, const GameContext& ctx,
                      const LookupConfig& lookupCfg, std::string& replyOut,
                      bool& okOut, bool allowNetwork = true);
+
+// Matching quest/NPC entries, formatted as a references block.
+std::string matchQuestReferences(const std::vector<QuestEntry>& data, const std::string& question);
+
+// Reads the installed addon's QuestData.lua, falling back to a packaged or
+// repository copy found beside the executable or in the current directory.
+std::vector<QuestEntry> loadQuestData(const LookupConfig& lookupCfg);
 
 // Compact, structured context block attached to every question.
 std::string buildContextBlock(const GameContext& ctx);

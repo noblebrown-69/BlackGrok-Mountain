@@ -1,10 +1,10 @@
 // Chat-log bridge: picks up questions typed in the in-game BlackGrok panel.
 //
-// The addon cannot reach the network, so on Enter it whispers a tagged line to
-// the player's own character ("[BGM:<bot>] <question>"). With chat logging on,
-// the client writes that line to Logs/WoWChatLog.txt. This tailer reads new
-// lines, keeps only tagged lines sent by the player's own character, and hands
-// the question to the bot router. Read-only: nothing is written to the game.
+// The addon cannot reach the network, so on Enter it posts a tagged line to a
+// private per-character custom chat channel ("[BGM:<bot>#<6hex>] <question>")
+// and toggles LoggingChat(false)/LoggingChat(true) to flush Logs/WoWChatLog.txt.
+// This tailer reads new lines, keeps only tagged lines sent by the player's own
+// character, and hands the question to the bot router.
 
 #pragma once
 
@@ -18,8 +18,10 @@ namespace bgm {
 
 struct GameQuestion {
     std::string bot;       // persona id from the tag, lowercased ("" = default)
+    std::string tag;       // 6-hex question tag from "#<hex>", lowercased ("" if absent)
     std::string question;
     std::string sender;    // sender as written in the log ("" when unknown)
+    std::string channel;   // custom channel name when sent on a channel ("" otherwise)
     bool outgoing = false; // "To <name>:" whisper sent by the player
 };
 

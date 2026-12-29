@@ -1,11 +1,12 @@
 ## Interface: 16001
 ## Title: BlackGrok Mountain
-## Notes: Companion addon for the BlackGrok Mountain overlay. Ask a Grok bot from the in-game panel; the answer shows on the HUD.
+## Notes: Companion addon for the BlackGrok Mountain overlay. Ask a Grok bot from the in-game panel or the HUD; answers return on /reload or instantly on the HUD.
 ## Author: noblebrown-69
-## Version: 0.6.2
+## Version: 0.7.0
 ## X-License: MIT
 ## SavedVariables: BlackGrokMountainDB
 
 QuestData.lua
 BotList.lua
+Answers.lua
 BlackGrokMountain.lua

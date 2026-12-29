@@ -69,7 +69,36 @@ function Minimap:GetHeight() return 140 end
 local sent = {}
 function SendChatMessage(msg, kind, lang, target) sent[#sent + 1] = { msg = msg, kind = kind, target = target } end
 local logging = false
-function LoggingChat(v) if v ~= nil then logging = v and true or false end return logging end
+local logCalls = {}
+function LoggingChat(v)
+    if v ~= nil then
+        logging = v and true or false
+        logCalls[#logCalls + 1] = logging
+    end
+    return logging
+end
+local joinedChannels = {}
+local removedChannels = {}
+NUM_CHAT_WINDOWS = 2
+ChatFrame1 = { name = "ChatFrame1" }
+ChatFrame2 = { name = "ChatFrame2" }
+function JoinChannelByName(name, pass)
+    if not joinedChannels[name] then
+        local idx = 5
+        for _ in pairs(joinedChannels) do idx = idx + 1 end
+        joinedChannels[name] = { idx = idx, pass = pass }
+    end
+end
+function GetChannelName(name)
+    local c = joinedChannels[name]
+    if c then return c.idx, name end
+    return 0, nil
+end
+function ChatFrame_RemoveChannel(cf, name)
+    removedChannels[#removedChannels + 1] = { cf = cf.name, chan = name }
+end
+local reloadCount = 0
+function ReloadUI() reloadCount = reloadCount + 1 end
 UIParent = setmetatable({ shown = true, scripts = {}, events = {} }, Frame)
 UISpecialFrames = {}
 
@@ -120,6 +149,7 @@ end
 -- ---- load addon ------------------------------------------------------------
 BlackGrokMountainDB = nil
 assert(loadfile(ADDON .. "/QuestData.lua"))()
+assert(loadfile(ADDON .. "/Answers.lua"))()
 assert(loadfile(ADDON .. "/BlackGrokMountain.lua"))()
 local BGM = BlackGrokMountain
 check(type(BGM) == "table", "addon loads and exposes BlackGrokMountain")
@@ -191,38 +221,83 @@ check(btn:IsShown(), "/bgm minimap restores a button that is hidden even when th
 pt = btn.points
 check(pt and math.abs(math.sqrt(pt[4] ^ 2 + pt[5] ^ 2) - 78) < 0.01, "/bgm minimap puts the button back on the edge")
 
--- asking from the panel: no chat is sent, and the status never claims "Sent"
+-- asking from the panel: joins private channel, sends tagged CHANNEL msg, flushes chat log
 check(logging == true, "login turns on chat logging")
+local chanName, chanPass = BGM.ChannelInfo()
+check(chanName:match("^bgm%x%x%x%x%x%x%x%x$") ~= nil and chanPass:match("^%x%x%x%x%x%x%x%x$") ~= nil,
+      "channel name is per-character bgm<8hex> with password stored in SavedVariables")
+check(joinedChannels[chanName] ~= nil and joinedChannels[chanName].pass == chanPass,
+      "login joins private channel with password")
+check(#removedChannels >= 2 and removedChannels[1].chan == chanName,
+      "private channel is hidden from chat frames via ChatFrame_RemoveChannel")
+
+local getBtn = BlackGrokMountainGetAnswerButton
+check(getBtn ~= nil and not getBtn:IsShown(), "Get answer button starts hidden when nothing is pending")
+
 local box = BlackGrokMountainSearch
+logCalls = {}
 box:SetText("Is this working?")
 box.scripts.OnEnterPressed(box)
-check(#sent == 0, "Enter in the panel sends no chat (self-whisper is rejected by Forever)")
-local askStatus
-for _, f in ipairs(frames) do
-    local t = f.text or ""
-    if t:find("To ask ", 1, true) and t:find("Ctrl+Shift+G", 1, true) then askStatus = t end
+check(#sent == 1 and sent[1].kind == "CHANNEL" and sent[1].target == joinedChannels[chanName].idx,
+      "Enter sends question to private CHANNEL index")
+local tag1 = sent[1].msg:match("^%[BGM:blackgrok#(%x%x%x%x%x%x)%] Is this working%?$")
+check(tag1 ~= nil, "channel message carries [BGM:<bot>#<6hex>] tag (got " .. tostring(sent[1].msg) .. ")")
+
+-- Verify flush toggle: false followed by true
+local sawFalseTrue = false
+for i = 1, #logCalls - 1 do
+    if logCalls[i] == false and logCalls[i + 1] == true then sawFalseTrue = true end
 end
-check(askStatus ~= nil, "Enter shows how to ask: press Ctrl+Shift+G and type on the HUD")
-check(askStatus and askStatus:find("BlackGrok", 1, true) ~= nil, "the ask status names the selected bot")
-local claimsSent = false
-for _, f in ipairs(frames) do
-    if (f.text or ""):find("Sent to", 1, true) then claimsSent = true end
-end
-check(not claimsSent, "panel never claims 'Sent'")
+check(sawFalseTrue and logging == true, "send flushes chat log via LoggingChat(false) -> LoggingChat(true)")
+check(BGM.HasPending() and #BGM.PendingQuestions() == 1 and BGM.PendingQuestions()[1].tag == tag1,
+      "pending question and tag are saved in SavedVariables")
+check(getBtn:IsShown(), "Get answer button appears once a question is pending")
+check(panel.answerText and panel.answerText:IsShown() and panel.answerText:GetText():find("Pending #" .. tag1, 1, true) ~= nil,
+      "panel displays pending question while waiting")
+
+-- Clicking Get answer sets reloadedForAnswer and calls ReloadUI()
+getBtn.scripts.OnClick(getBtn)
+check(reloadCount == 1 and BlackGrokMountainDB.reloadedForAnswer == true,
+      "Get answer button calls ReloadUI() and marks reloadedForAnswer")
+
+-- Simulate answer arriving in Answers.lua on reload
+BlackGrokMountainAnswers = {
+    {
+        tag = tag1,
+        bot = "blackgrok",
+        botName = "BlackGrok",
+        question = "Is this working?",
+        answer = "Yes, loud and clear.",
+        time = 1798509000,
+    },
+}
+local newCount = BGM.SyncAnswers()
+check(newCount == 1 and not BGM.HasPending(), "SyncAnswers matches tag across reload and clears pending state")
+BGM.RefreshResults("")
+check(not getBtn:IsShown(), "Get answer button hides once pending questions are answered")
+check(panel.answerText:IsShown() and panel.answerText:GetText():find("[NEW]", 1, true) ~= nil and
+      panel.answerText:GetText():find("Yes, loud and clear.", 1, true) ~= nil,
+      "panel renders new answer clearly marked [NEW]")
+
+-- Closing the panel marks answers as seen
+panel.scripts.OnHide(panel)
+check(not BGM.IsNewAnswer(BlackGrokMountainAnswers[1]), "closing the panel marks shown answers as seen")
+BlackGrokMountainAnswers = {}
+BlackGrokMountainDB.pending = {}
+
+-- Switching bots routes to the new bot
 btn.scripts.OnClick(btn, "RightButton")
 box:SetText("And now?")
 box.scripts.OnEnterPressed(box)
-local donaldAsk = false
-for _, f in ipairs(frames) do
-    local t = f.text or ""
-    if t:find("To ask ", 1, true) and t:find("Donald", 1, true) then donaldAsk = true end
-end
-check(#sent == 0 and donaldAsk, "after switching bots the ask status names the new bot and still sends no chat")
+check(#sent == 2 and sent[2].msg:find("^%[BGM:donald#%x%x%x%x%x%x%] And now%?$") ~= nil,
+      "after switching bots Enter tags the new bot")
 check(panel.hint and panel.hint:GetText():find("Donald", 1, true) ~= nil, "footer hint follows the selected bot")
 btn.scripts.OnClick(btn, "RightButton")
 btn.scripts.OnClick(btn, "RightButton")
 slash("ask hello there")
-check(#sent == 0, "/bgm ask sends no chat")
+check(#sent == 3 and sent[3].msg:find("^%[BGM:blackgrok#%x%x%x%x%x%x%] hello there$") ~= nil,
+      "/bgm ask sends a tagged channel message")
+BlackGrokMountainDB.pending = {}
 
 -- opacity
 check(BGM.Opacity() == 30, "panel background defaults to 30% opacity")
@@ -283,7 +358,7 @@ check(shownRows >= 2, "panel shows result rows for Mankrik (" .. shownRows .. ")
 local hintFound, statusFound = false, false
 for _, f in ipairs(frames) do
     local t = f.text or ""
-    if t:find("on the HUD", 1, true) and t:find("Ctrl+Shift+G", 1, true) then hintFound = true end
+    if t:find("Ctrl+Shift+G", 1, true) and t:find("/reload", 1, true) then hintFound = true end
     if t:find("match", 1, true) and t:find("You are in The Barrens", 1, true) then statusFound = true end
 end
 check(hintFound, "panel shows the HUD hotkey hint")
@@ -352,6 +427,9 @@ for _, sz in ipairs(sizes) do
     end
 end
 check(clean, "footer: status, hint, checkbox, label, slider, and grip never overlap (6 sizes x 3 wrap heights)")
+local Lp = BGM.FooterLayout(380, 330, 24, 24, true)
+check(Lp.getBtn ~= nil and Lp.getBtn.y >= Lp.status.y + Lp.status.h and Lp.footerTop >= Lp.getBtn.y + Lp.getBtn.h,
+      "footer: Get answer button sits cleanly above status without overlapping")
 check(inside, "footer: every part stays inside the panel and text spans the panel width")
 local small = BGM.FooterLayout(320, 250, 48, 36)
 local tall = BGM.FooterLayout(380, 760, 12, 12)

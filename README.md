@@ -79,21 +79,26 @@ Type the question and press **Enter**. The HUD sends it to the chosen bot
 through Discord with your zone, coordinates, quest log, level, and class, and
 shows the answer. The HUD has to be running (see auto-start below).
 
-The in-game panel is for bundled quest lookups. Type a quest, NPC, or place,
-for example Mankrik, to see locations from the addon's own data.
+### Asking from inside the game (v0.7.0)
 
-Earlier versions whispered a tagged question to your own character so the HUD
-could read it from the chat log. A live test on WoW Forever found two problems
-with that route:
+You can ask your bot directly from the in-game `/bgm` panel without leaving WoW:
 
-- The server rejected the whisper to yourself ("No player named ... is
-  currently playing."), so no tagged line was written.
-- The client wrote the chat log to disk in bursts several minutes apart
-  (unchanged for about 3 minutes, then again for about 6 minutes).
-
-So v0.6.2 no longer sends chat from the panel. Pressing Enter there shows how
-to ask on the HUD and never claims the question was sent. The HUD still reads
-tagged lines from the chat log if any arrive, for example from a custom channel.
+1. **Outbound (game -> HUD):** Pressing Enter in the panel (or `/bgm ask <question>`)
+   joins a private per-character custom chat channel (`bgm<8hex>`, passworded and
+   hidden from your chat tabs), posts `[BGM:<bot>#<6hex>] <question>`, and toggles
+   `LoggingChat(false)` / `LoggingChat(true)` to flush `Logs/WoWChatLog.txt` to
+   disk. The HUD filters for your own character's lines in that channel, dedupes
+   by tag, and forwards the question to the selected bot.
+2. **Inbound (HUD -> game):** When the bot replies, the HUD shows the answer
+   immediately on the overlay and atomically writes the last 20 answers to
+   `Interface/AddOns/BlackGrokMountain/Answers.lua` (the same pattern WeakAuras
+   Companion uses; `--install-addon --force` preserves existing answers).
+3. **Reload cost:** WoW only reads addon Lua files at login or `/reload`, so
+   pulling each answer into the in-game panel costs **one `/reload`** (a few
+   seconds of loading screen). Once a question is pending, a **Get answer**
+   button appears in the panel footer; clicking it calls `ReloadUI()` and reopens
+   the panel with new answers marked `[NEW]`. If you want answers instantly with
+   no reload, press `Ctrl+Shift+G` and ask on the HUD directly.
 
 The panel is resizable from the grip in its bottom-right corner, between
 320x250 and 800x760. Its size and position are saved per account. The footer
@@ -134,8 +139,7 @@ the copy shipped beside the executable or in the repository. The data is origina
 MIT license and does not include Questie or other GPL databases.
 
 The addon only uses the game's UI API. It cannot start programs or open network
-connections, and it does not use pixel or screen-reading tricks. Its only link
-to the HUD is the SavedVariables snapshot the game writes on logout or /reload.
+connections, and it does not use pixel or screen-reading tricks. It uses only sanctioned UI APIs: SavedVariables snapshots, a private chat channel logged to `Logs/WoWChatLog.txt`, and `Answers.lua` loaded on `/reload`.
 The minimap button opens the in-game panel; the desktop HUD is shown with the
 hotkey.
 

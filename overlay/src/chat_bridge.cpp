@@ -69,38 +69,74 @@ std::string stripChatEscapes(const std::string& s) {
 bool parseChatLogQuestion(const std::string& rawLine, const std::string& ownName, GameQuestion& out) {
     std::string line = rawLine;
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-    const std::string tag = "[BGM";
-    const auto t = line.find(tag);
+    const std::string prefix = "[BGM";
+    const auto t = line.find(prefix);
     if (t == std::string::npos) return false;
     const auto close = line.find(']', t);
     if (close == std::string::npos) return false;
+
     std::string bot;
-    if (line[t + 4] == ':') bot = lower(trim(line.substr(t + 5, close - t - 5)));
-    else if (t + 4 != close) return false;
+    std::string qtag;
+    if (line[t + 4] == ':') {
+        const std::string spec = trim(line.substr(t + 5, close - t - 5));
+        const auto hash = spec.find('#');
+        if (hash != std::string::npos) {
+            bot = lower(trim(spec.substr(0, hash)));
+            qtag = lower(trim(spec.substr(hash + 1)));
+        } else {
+            bot = lower(spec);
+        }
+    } else if (line[t + 4] == '#') {
+        qtag = lower(trim(line.substr(t + 5, close - t - 5)));
+    } else if (t + 4 != close) {
+        return false;
+    }
+
     const std::string question = trim(stripChatEscapes(line.substr(close + 1)));
     if (question.empty()) return false;
 
-    // Header is everything before the tag; the sender lives there.
-    const std::string head = line.substr(0, t);
+    // Header is everything before the tag; strip WoW link escapes so both
+    // retail-style "|Hchannel:...|h[5. chan]|h |Hplayer:Oda|h[Oda]|h:" and
+    // Forever-style "[5. chan] Oda:" normalize cleanly.
+    const std::string head = stripChatEscapes(line.substr(0, t));
     std::string sender;
+    std::string channel;
     bool outgoing = false;
+
     const auto to = head.find(" To ");
-    const auto arrow = head.find("To |Hplayer");
-    if (to != std::string::npos || arrow != std::string::npos) {
+    if (to != std::string::npos) {
         outgoing = true;
-        bracketName(head, to != std::string::npos ? to : arrow, sender);
+        if (!bracketName(head, to, sender)) {
+            const auto colon = head.find(':', to + 4);
+            if (colon != std::string::npos) sender = trim(head.substr(to + 4, colon - (to + 4)));
+        }
     } else {
-        // "<sender> whispers:", "[5. Chan] <sender>:", etc. Use the last
-        // bracketed name in the header, skipping channel names ("5. Name").
+        // Look for "[<num>. <channel>]" prefix first (channel messages).
         std::size_t pos = 0;
+        std::size_t chanEnd = std::string::npos;
         while (true) {
             const auto a = head.find('[', pos);
             if (a == std::string::npos) break;
             const auto b = head.find(']', a);
             if (b == std::string::npos) break;
             const std::string cand = head.substr(a + 1, b - a - 1);
-            if (cand.find(". ") == std::string::npos) sender = cand;
+            const auto dot = cand.find(". ");
+            if (dot != std::string::npos && dot > 0 &&
+                std::all_of(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(dot),
+                            [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+                channel = trim(cand.substr(dot + 2));
+                chanEnd = b + 1;
+            } else {
+                sender = cand;
+            }
             pos = b + 1;
+        }
+        // Forever writes "[5. bgm1234] Oda: ..." without brackets around sender.
+        if (sender.empty() && chanEnd != std::string::npos) {
+            const auto colon = head.rfind(':');
+            if (colon != std::string::npos && colon > chanEnd) {
+                sender = trim(head.substr(chanEnd, colon - chanEnd));
+            }
         }
     }
 
@@ -114,8 +150,10 @@ bool parseChatLogQuestion(const std::string& rawLine, const std::string& ownName
     }
 
     out.bot = bot;
+    out.tag = qtag;
     out.question = question;
     out.sender = sender;
+    out.channel = channel;
     out.outgoing = outgoing;
     return true;
 }

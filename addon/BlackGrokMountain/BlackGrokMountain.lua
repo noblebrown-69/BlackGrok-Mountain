@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.6.2"
+local VERSION = "0.7.0"
 local PREFIX = "|cffd8a657BlackGrok Mountain|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -342,20 +342,17 @@ function BGM.TooltipLines()
 end
 
 function BGM.PanelHint()
-    return "Ask |cffffffff" .. BGM.CurrentBot().name .. "|r on the HUD: press |cffffffff" .. HUD_HOTKEY ..
-        "|r, type, Enter. Right-click the minimap button to switch bots."
+    return "Press Enter to ask |cffffffff" .. BGM.CurrentBot().name .. "|r in-game (/reload for reply) or |cffffffff" ..
+        HUD_HOTKEY .. "|r for instant HUD replies. Right-click minimap to switch bots."
 end
 
 -- ---------------------------------------------------------------- chat-log bridge
 
 local statusText
 
--- The addon cannot use the network. v0.5 sent a tagged self-whisper so the
--- desktop HUD could read it from Logs/WoWChatLog.txt. On WoW Forever that
--- whisper is rejected ("No player named ... is currently playing"), and the
--- client writes the chat log in bursts minutes apart, so the panel no longer
--- sends chat. It keeps the bundled quest search and points to the HUD hotkey,
--- which opens the HUD with the keyboard in its input box.
+-- Outbound questions go over a private per-character custom chat channel with
+-- a LoggingChat(false)/(true) flush so the HUD reads them from WoWChatLog.txt.
+-- Inbound answers are written by the HUD to Answers.lua and loaded on /reload.
 function BGM.BotIndex()
     local i = tonumber(db().bot) or 1
     local saved = db().botId
@@ -424,28 +421,216 @@ function BGM.CycleBot()
     return bot
 end
 
+local function hash32(s)
+    local h = 5381
+    for i = 1, #s do
+        h = (h * 33 + string.byte(s, i)) % 4294967296
+    end
+    return h
+end
+
+local function answerKey(a)
+    if type(a) ~= "table" then return "" end
+    if type(a.tag) == "string" and a.tag ~= "" then return a.tag end
+    return tostring(a.time or 0) .. ":" .. tostring(a.question or "")
+end
+
+function BGM.ChannelInfo()
+    local name = safe(UnitName, "player") or "player"
+    local realm = safe(GetRealmName) or ""
+    local key = name .. "@" .. realm
+    if type(db().channels) ~= "table" then db().channels = {} end
+    local c = db().channels[key]
+    if type(c) ~= "table" or type(c.name) ~= "string" or c.name == "" then
+        local h1 = hash32(key .. ":bgm:chan")
+        local h2 = hash32(key .. ":bgm:pass:" .. tostring(safe(time) or 0))
+        c = {
+            name = string.format("bgm%08x", h1),
+            password = string.format("%08x", h2),
+        }
+        db().channels[key] = c
+    end
+    return c.name, c.password
+end
+
+function BGM.HideChannel(chanName)
+    if type(chanName) ~= "string" or chanName == "" then return end
+    if type(ChatFrame_RemoveChannel) ~= "function" then return end
+    local n = tonumber(NUM_CHAT_WINDOWS) or 10
+    for i = 1, n do
+        local cf = _G["ChatFrame" .. i]
+        if cf then safe(ChatFrame_RemoveChannel, cf, chanName) end
+    end
+end
+
+function BGM.EnsureChannel()
+    local chanName, pass = BGM.ChannelInfo()
+    local idx = safe(GetChannelName, chanName)
+    if type(idx) == "number" and idx > 0 then
+        BGM.HideChannel(chanName)
+        return idx, chanName
+    end
+    if type(JoinChannelByName) == "function" then
+        safe(JoinChannelByName, chanName, pass)
+    elseif type(JoinTemporaryChannel) == "function" then
+        safe(JoinTemporaryChannel, chanName, pass)
+    end
+    BGM.HideChannel(chanName)
+    idx = safe(GetChannelName, chanName)
+    return (type(idx) == "number" and idx or 0), chanName
+end
+
 function BGM.EnableChatLog()
     if type(LoggingChat) ~= "function" then return false end
     if not safe(LoggingChat) then safe(LoggingChat, true) end
     return safe(LoggingChat) and true or false
 end
 
--- Status shown when Enter is pressed in the panel. Never says "Sent": the
--- panel cannot deliver a question to the HUD.
-function BGM.AskStatus()
-    return "To ask |cffd8a657" .. BGM.CurrentBot().name .. "|r, press |cffffffff" .. HUD_HOTKEY ..
-        "|r, type your question on the HUD, and press Enter. This panel searches bundled quests."
+-- Toggle LoggingChat off then on to flush WoW's buffered Logs/WoWChatLog.txt
+-- to disk. Also schedules a short deferred toggle for the echoed channel line.
+function BGM.FlushChatLog(deferOnly)
+    if type(LoggingChat) ~= "function" then return false end
+    if not deferOnly then
+        safe(LoggingChat, false)
+        safe(LoggingChat, true)
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0.5, function()
+            safe(LoggingChat, false)
+            safe(LoggingChat, true)
+        end)
+    end
+    return safe(LoggingChat) and true or false
 end
 
--- Kept for /bgm ask and the Enter key. Sends no chat; returns the status line.
+function BGM.NextTag()
+    db().tagSeq = (tonumber(db().tagSeq) or 0) + 1
+    local seed = tostring(db().tagSeq) .. ":" .. tostring(safe(time) or 0) .. ":" .. tostring(safe(UnitName, "player") or "")
+    return string.format("%06x", hash32(seed) % 16777216)
+end
+
+function BGM.Answers()
+    if type(_G.BlackGrokMountainAnswers) == "table" then
+        return _G.BlackGrokMountainAnswers
+    end
+    return {}
+end
+
+function BGM.PendingQuestions()
+    if type(db().pending) ~= "table" then db().pending = {} end
+    return db().pending
+end
+
+function BGM.HasPending()
+    return #BGM.PendingQuestions() > 0
+end
+
+function BGM.IsNewAnswer(a)
+    local k = answerKey(a)
+    if k == "" then return false end
+    local seen = db().seenAnswers
+    return not (type(seen) == "table" and seen[k])
+end
+
+function BGM.MarkAnswersSeen()
+    local answers = BGM.Answers()
+    if #answers == 0 then return end
+    if type(db().seenAnswers) ~= "table" then db().seenAnswers = {} end
+    for _, a in ipairs(answers) do
+        local k = answerKey(a)
+        if k ~= "" then db().seenAnswers[k] = true end
+    end
+end
+
+-- Drops pending entries whose tags have arrived in BlackGrokMountainAnswers.
+-- Returns the number of unseen answers currently loaded.
+function BGM.SyncAnswers()
+    local answers = BGM.Answers()
+    local answered = {}
+    local newCount = 0
+    for _, a in ipairs(answers) do
+        if type(a) == "table" then
+            if type(a.tag) == "string" and a.tag ~= "" then
+                answered[string.lower(a.tag)] = true
+            end
+            if BGM.IsNewAnswer(a) then newCount = newCount + 1 end
+        end
+    end
+    local pend = BGM.PendingQuestions()
+    local kept = {}
+    for _, p in ipairs(pend) do
+        local tag = type(p) == "table" and type(p.tag) == "string" and string.lower(p.tag) or ""
+        if tag == "" or not answered[tag] then
+            kept[#kept + 1] = p
+        end
+    end
+    db().pending = kept
+    return newCount
+end
+
+function BGM.FormatAnswers()
+    local blocks = {}
+    local pend = BGM.PendingQuestions()
+    for i = #pend, 1, -1 do
+        local p = pend[i]
+        if type(p) == "table" then
+            blocks[#blocks + 1] = string.format("|cffd8a657[Pending #%s]|r |cffffffff%s|r: %s",
+                tostring(p.tag or ""), tostring(p.botName or p.bot or "Bot"), tostring(p.question or ""))
+        end
+    end
+    local answers = BGM.Answers()
+    local shown = 0
+    for i = #answers, 1, -1 do
+        if shown >= 5 then break end
+        local a = answers[i]
+        if type(a) == "table" then
+            local badge = BGM.IsNewAnswer(a) and "|cff66dd88[NEW]|r " or ""
+            local who = tostring(a.botName or a.bot or "Bot")
+            local q = tostring(a.question or "")
+            local ans = tostring(a.answer or "")
+            blocks[#blocks + 1] = string.format("%s|cffd8a657%s|r - |cffffffff%s|r\n|cffe8e0d5%s|r",
+                badge, who, q, ans)
+            shown = shown + 1
+        end
+    end
+    return table.concat(blocks, "\n\n")
+end
+
+function BGM.AskStatus(botName)
+    local name = botName or BGM.CurrentBot().name
+    return name .. " usually answers in ~20-30s; the HUD shows it instantly."
+end
+
+-- Sends a tagged question over the private per-character channel and flushes
+-- Logs/WoWChatLog.txt so the HUD picks it up. Returns (statusMsg, sentBool).
 function BGM.SendQuestion(text)
-    if trim(text) == "" then return nil end
-    return BGM.AskStatus()
+    local q = trim(text)
+    if q == "" then return nil, false end
+    BGM.EnableChatLog()
+    local chanIdx, chanName = BGM.EnsureChannel()
+    if chanIdx == 0 then
+        return "Joining private channel " .. chanName .. "... press Enter once more to send.", false
+    end
+    local bot = BGM.CurrentBot()
+    local tag = BGM.NextTag()
+    local wire = "[BGM:" .. bot.id .. "#" .. tag .. "] " .. q
+    safe(SendChatMessage, wire, "CHANNEL", nil, chanIdx)
+    BGM.FlushChatLog()
+    local pend = BGM.PendingQuestions()
+    pend[#pend + 1] = {
+        tag = tag,
+        bot = bot.id,
+        botName = bot.name,
+        question = q,
+        askedAt = safe(time) or 0,
+    }
+    while #pend > 20 do table.remove(pend, 1) end
+    return "Sent to |cffd8a657" .. bot.name .. "|r (#" .. tag .. "). " .. BGM.AskStatus(bot.name), true
 end
 
 -- ---------------------------------------------------------------- panel
 
-local panel, searchBox, resultLines
+local panel, searchBox, resultLines, answerText, getAnswerBtn
 
 local function setShown(frame, shown)
     if not frame then return end
@@ -483,27 +668,50 @@ end
 
 function BGM.RefreshResults(query)
     if not resultLines then return end
-    local results, total = BGM.Search(query)
-    for i, row in ipairs(resultLines) do
-        local e = results[i]
-        row.hasResult = e ~= nil
-        if e then
-            local head, where, note = BGM.FormatResult(e)
-            row.head:SetText(head)
-            row.where:SetText(where)
-            row.note:SetText(note or "")
-            setShown(row, true)
-        else
+    BGM.SyncAnswers()
+    local q = trim(query)
+    local showAnswers = (q == "") and (BGM.HasPending() or #BGM.Answers() > 0)
+    local results, total = {}, 0
+    if showAnswers then
+        for _, row in ipairs(resultLines) do
+            row.hasResult = false
             setShown(row, false)
         end
+        if answerText then
+            answerText:SetText(BGM.FormatAnswers())
+            setShown(answerText, true)
+        end
+    else
+        if answerText then setShown(answerText, false) end
+        results, total = BGM.Search(query)
+        for i, row in ipairs(resultLines) do
+            local e = results[i]
+            row.hasResult = e ~= nil
+            if e then
+                local head, where, note = BGM.FormatResult(e)
+                row.head:SetText(head)
+                row.where:SetText(where)
+                row.note:SetText(note or "")
+                setShown(row, true)
+            else
+                setShown(row, false)
+            end
+        end
     end
-    local q = trim(query)
     local msg
-    if q == "" then
+    if showAnswers then
+        if BGM.HasPending() then
+            local pend = BGM.PendingQuestions()
+            local last = pend[#pend]
+            msg = BGM.AskStatus(last and last.botName or BGM.CurrentBot().name)
+        else
+            msg = "In-game answers loaded. Type to search quests or press Enter to ask |cffd8a657" .. BGM.CurrentBot().name .. "|r."
+        end
+    elseif q == "" then
         local n = type(BlackGrokMountainQuestData) == "table" and #BlackGrokMountainQuestData or 0
-        msg = string.format("Type a quest, NPC, or place, e.g. Mankrik. %d bundled entries.", n)
+        msg = string.format("Type a question + Enter, or search %d bundled quests (e.g. Mankrik).", n)
     elseif total == 0 then
-        msg = "No bundled match. Press |cffffffff" .. HUD_HOTKEY .. "|r to ask |cffd8a657" .. BGM.CurrentBot().name .. "|r on the HUD."
+        msg = "No bundled match. Press Enter to ask |cffd8a657" .. BGM.CurrentBot().name .. "|r (or |cffffffff" .. HUD_HOTKEY .. "|r on the HUD)."
     else
         msg = string.format("%d match%s for \"%s\"%s", total, total == 1 and "" or "es", q,
             total > #results and string.format(" (showing %d)", #results) or "")
@@ -569,7 +777,7 @@ end
 
 -- Rectangles in panel coordinates, origin bottom-left, y growing upward.
 -- statusH and hintH are the rendered (wrapped) heights of those strings.
-function BGM.FooterLayout(w, h, statusH, hintH)
+function BGM.FooterLayout(w, h, statusH, hintH, hasPending)
     w, h = BGM.ClampPanelSize(w, h)
     statusH = math.max(10, tonumber(statusH) or 12)
     hintH = math.max(10, tonumber(hintH) or 12)
@@ -581,7 +789,12 @@ function BGM.FooterLayout(w, h, statusH, hintH)
     L.label = { x = 32, y = 7, w = math.max(20, L.slider.x - 6 - 32), h = 14 }
     L.hint = { x = 14, y = CONTROLS_H + 2, w = textW, h = hintH }
     L.status = { x = 14, y = L.hint.y + hintH + FOOTER_GAP, w = textW, h = statusH }
-    L.footerTop = L.status.y + statusH + 6          -- top edge of the footer block
+    if hasPending then
+        L.getBtn = { x = 14, y = L.status.y + statusH + FOOTER_GAP, w = 110, h = 22 }
+        L.footerTop = L.getBtn.y + L.getBtn.h + 6
+    else
+        L.footerTop = L.status.y + statusH + 6      -- top edge of the footer block
+    end
     local avail = h - RESULTS_TOP - L.footerTop
     L.rows = math.max(0, math.min(MAX_RESULTS, math.floor(avail / ROW_H)))
     L.rowW = w - 28
@@ -613,9 +826,23 @@ function BGM.LayoutPanel()
     local textW = BGM.ClampPanelSize(w, h) - 28
     if panel.hint and panel.hint.SetWidth then panel.hint:SetWidth(textW) end
     if statusText and statusText.SetWidth then statusText:SetWidth(textW) end
-    local L = BGM.FooterLayout(w, h, stringHeight(statusText, 12), stringHeight(panel.hint, 22))
+    local hasPending = BGM.HasPending()
+    local L = BGM.FooterLayout(w, h, stringHeight(statusText, 12), stringHeight(panel.hint, 22), hasPending)
     placeTop(statusText, L.status.x, L.status.y + L.status.h, h, L.status.w)
     placeTop(panel.hint, L.hint.x, L.hint.y + L.hint.h, h, L.hint.w)
+    if getAnswerBtn then
+        if hasPending and L.getBtn then
+            getAnswerBtn:ClearAllPoints()
+            getAnswerBtn:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", L.getBtn.x, L.getBtn.y)
+            getAnswerBtn:SetSize(L.getBtn.w, L.getBtn.h)
+            setShown(getAnswerBtn, true)
+        else
+            setShown(getAnswerBtn, false)
+        end
+    end
+    if answerText and answerText.SetWidth then
+        answerText:SetWidth(L.rowW)
+    end
     if showBox then
         showBox:ClearAllPoints()
         showBox:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", L.check.x, L.check.y)
@@ -712,9 +939,12 @@ local function makePanel()
         BGM.RefreshResults(self:GetText())
     end)
     searchBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    -- Enter does not send chat (see BGM.SendQuestion); it explains how to ask.
+    -- Enter sends the question to the private channel and flushes the chat log.
     searchBox:SetScript("OnEnterPressed", function(self)
-        local msg = BGM.SendQuestion(self:GetText())
+        local msg, sent = BGM.SendQuestion(self:GetText())
+        if sent and self.SetText then
+            self:SetText("")
+        end
         if msg and statusText then statusText:SetText(msg) end
         self:ClearFocus()
         BGM.LayoutPanel()
@@ -742,6 +972,30 @@ local function makePanel()
         row.hasResult = false
         resultLines[i] = row
     end
+
+    answerText = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    answerText:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -RESULTS_TOP)
+    answerText:SetJustifyH("LEFT")
+    if answerText.SetJustifyV then answerText:SetJustifyV("TOP") end
+    if answerText.SetWordWrap then answerText:SetWordWrap(true) end
+    answerText:SetWidth(350)
+    shadow(answerText)
+    setShown(answerText, false)
+    panel.answerText = answerText
+
+    getAnswerBtn = CreateFrame("Button", "BlackGrokMountainGetAnswerButton", panel, "UIPanelButtonTemplate")
+    getAnswerBtn:SetSize(110, 22)
+    getAnswerBtn:SetText("Get answer")
+    getAnswerBtn:SetScript("OnClick", function()
+        db().reloadedForAnswer = true
+        safe(ReloadUI)
+    end)
+    setShown(getAnswerBtn, false)
+    panel.getAnswerBtn = getAnswerBtn
+
+    panel:SetScript("OnHide", function()
+        BGM.MarkAnswersSeen()
+    end)
 
     -- Footer, bottom to top: controls row (checkbox, slider, grip), hint, status.
     -- Every footer string is anchored by its TOP so wrapped lines grow downward
@@ -1065,15 +1319,32 @@ local function scheduleSnapshot(reason)
     end
 end
 
+local flushPending = false
 frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 frame:RegisterEvent("QUEST_LOG_UPDATE")
 frame:RegisterEvent("PLAYER_LOGOUT")
+frame:RegisterEvent("CHAT_MSG_CHANNEL")
 
-frame:SetScript("OnEvent", function(_, event)
+frame:SetScript("OnEvent", function(_, event, arg1)
     if event == "PLAYER_LOGOUT" then
         snapshot("logout")
+    elseif event == "CHAT_MSG_CHANNEL" then
+        if type(arg1) == "string" and arg1:sub(1, 5) == "[BGM:" and not flushPending then
+            flushPending = true
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.1, function()
+                    flushPending = false
+                    safe(LoggingChat, false)
+                    safe(LoggingChat, true)
+                end)
+            else
+                flushPending = false
+                safe(LoggingChat, false)
+                safe(LoggingChat, true)
+            end
+        end
     elseif event == "PLAYER_LOGIN" then
         scheduleSnapshot("login")
         if db().layout ~= 5 then
@@ -1081,10 +1352,17 @@ frame:SetScript("OnEvent", function(_, event)
             db().minimapHidden = false
         end
         BGM.EnableChatLog()
+        BGM.EnsureChannel()
+        local newCount = BGM.SyncAnswers()
         makeMinimapButton()
         makePanel()
         if showBox and showBox.SetChecked then showBox:SetChecked(not db().minimapHidden) end
-        print(PREFIX .. "v" .. VERSION .. " loaded. Click the Grok minimap button or type /bgm. HUD: " .. HUD_HOTKEY .. ".")
+        if db().reloadedForAnswer then
+            db().reloadedForAnswer = false
+            BGM.TogglePanel(true)
+        end
+        local extra = newCount > 0 and (" (" .. newCount .. " new answer" .. (newCount == 1 and "" or "s") .. ")") or ""
+        print(PREFIX .. "v" .. VERSION .. " loaded" .. extra .. ". Click the Grok minimap button or type /bgm. HUD: " .. HUD_HOTKEY .. ".")
     else
         scheduleSnapshot(event)
     end

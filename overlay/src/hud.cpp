@@ -23,6 +23,9 @@
 #include "setup_prompts.hpp"
 #include "combat_log.hpp"
 #include "chat_bridge.hpp"
+#include "answers_writer.hpp"
+#include <unordered_map>
+#include <unordered_set>
 #include "saved_vars.hpp"
 #include "watcher.hpp"
 #include "wow_lookup.hpp"
@@ -245,10 +248,20 @@ struct App {
     bool hasSnapshot = false;
     std::string snapshotAge;
 
+    struct PendingGameAsk {
+        std::string tag;
+        std::string botId;
+        std::string botName;
+        std::string question;
+    };
+
     std::unique_ptr<CombatLogTail> tail;
     std::unique_ptr<ChatLogTail> chatLog;
     bool gameQuestionSeen = false;
     bool showForGameQuestion = false;
+    std::unordered_set<std::string> seenGameTags;
+    std::unordered_map<std::uint64_t, PendingGameAsk> pendingGameAsks;
+    AnswersStore answersStore;
 
     std::unique_ptr<BotWorker> worker;
     std::vector<ChatEntry> chat;
@@ -297,6 +310,10 @@ void refreshSources(App& app, bool force, double nowSeconds) {
                                         : std::make_unique<CombatLogTail>(d.foreverDir / "Logs");
         app.chatLog = d.foreverDir.empty() ? nullptr
                                            : std::make_unique<ChatLogTail>(d.foreverDir / "Logs" / "WoWChatLog.txt");
+        if (app.chatLog) {
+            std::cout << "chat-bridge: watching " << app.chatLog->file().string() << std::endl;
+            app.answersStore.loadIfPresent(d.foreverDir / "Interface" / "AddOns" / "BlackGrokMountain" / "Answers.lua");
+        }
         app.snapshotPath.clear();
     }
     const fs::path newest = d.snapshots.empty() ? fs::path() : d.snapshots.front();
@@ -390,21 +407,23 @@ void pollGameChat(App& app) {
     for (const auto& line : lines) {
         GameQuestion q;
         if (!parseChatLogQuestion(line, own, q)) continue;
+        if (!q.tag.empty() && !app.seenGameTags.insert(q.tag).second) continue;
         const BotProfile& bot = botForGameQuestion(app, q.bot);
         const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
         app.chat.push_back({ChatEntry::Who::User, "You (in game)", q.question, false, 0, {}, {}, 0.0});
         const std::uint64_t id = app.worker->ask(bot, q.question, currentContext(app), app.lookupConfig(), app.config.discord);
+        app.pendingGameAsks[id] = App::PendingGameAsk{q.tag, bot.id, bot.name, q.question};
         app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}, nowSec});
         app.scrollToBottom = true;
         app.gameQuestionSeen = true;
         app.showForGameQuestion = true;
-        std::cout << "chat-bridge: question from game -> " << bot.name << ": " << q.question << std::endl;
+        std::cout << "chat-bridge: question from game"
+                  << (q.tag.empty() ? "" : " [#" + q.tag + "]")
+                  << " -> " << bot.name << ": " << q.question << std::endl;
     }
 }
 
 void collectReplies(App& app) {
-    const std::size_t before = app.chat.size();
-    (void)before;
     std::vector<BotReply> replies;
     app.worker->collect(replies);
     for (const auto& r : replies) {
@@ -415,6 +434,30 @@ void collectReplies(App& app) {
                 if (!r.ok) e.who = ChatEntry::Who::Note;
                 if (e.speaker != "You")
                     std::cout << "chat-bridge: reply from " << e.speaker << ": " << r.text << std::endl;
+            }
+        }
+        const auto pit = app.pendingGameAsks.find(r.id);
+        if (pit != app.pendingGameAsks.end()) {
+            const App::PendingGameAsk ask = std::move(pit->second);
+            app.pendingGameAsks.erase(pit);
+            AnswerRecord rec;
+            rec.tag = ask.tag;
+            rec.bot = ask.botId;
+            rec.botName = ask.botName;
+            rec.question = ask.question;
+            rec.answer = r.text;
+            rec.time = static_cast<std::int64_t>(std::time(nullptr));
+            app.answersStore.add(std::move(rec));
+            if (!app.foreverDir.empty()) {
+                const fs::path ansPath = app.foreverDir / "Interface" / "AddOns" / "BlackGrokMountain" / "Answers.lua";
+                std::string err;
+                if (app.answersStore.save(ansPath, err)) {
+                    std::cout << "chat-bridge: wrote " << ansPath.string()
+                              << " (tag #" << ask.tag << ", " << app.answersStore.records().size()
+                              << " stored)" << std::endl;
+                } else {
+                    std::cerr << "chat-bridge: failed to write Answers.lua: " << err << std::endl;
+                }
             }
         }
         app.scrollToBottom = true;

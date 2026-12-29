@@ -43,6 +43,7 @@
 #include "discord_client.hpp"
 #include "combat_log.hpp"
 #include "chat_bridge.hpp"
+#include "answers_writer.hpp"
 #include "hud.hpp"
 #include "saved_vars.hpp"
 #include "watcher.hpp"
@@ -175,7 +176,11 @@ bool installAddon(const std::string& wowRoot, const fs::path& exeDir, bool force
     (void)tocSrc;
     (void)luaSrc;
     for (const auto& f : addonFiles) {
-        fs::copy_file(f, destDir / f.filename(), opts, ec);
+        const fs::path dst = destDir / f.filename();
+        // Preserve existing Answers.lua so --install-addon --force never clobbers in-game answers.
+        if (f.filename() == "Answers.lua" && fs::exists(dst, ec)) continue;
+        ec.clear();
+        fs::copy_file(f, dst, opts, ec);
         if (ec) {
             message = "Failed to copy " + f.filename().string() + ": " + ec.message();
             return false;
@@ -467,6 +472,17 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
               "chat bridge: untagged lines are ignored");
         check(!bgm::parseChatLogQuestion("12/28 17:40:05.000  To |Hplayer:Bob|h[Bob]|h: [BGM:blackgrok] for bob", "Oda", q),
               "chat bridge: whisper to someone else is ignored");
+        check(bgm::parseChatLogQuestion("12/28 18:45:00.123  [5. bgm7a3f1c] Oda: [BGM:illidan#a1b2c3] Where is Mankrik's wife?", "Oda", q) &&
+                  q.bot == "illidan" && q.tag == "a1b2c3" && q.channel == "bgm7a3f1c" &&
+                  q.question == "Where is Mankrik's wife?" && !q.outgoing,
+              "chat bridge: Forever plain channel line with #tag accepted for own character");
+        check(!bgm::parseChatLogQuestion("12/28 18:45:00.123  [5. bgm7a3f1c] Stranger: [BGM:illidan#a1b2c3] spoofed", "Oda", q),
+              "chat bridge: Forever plain channel line from another player is rejected");
+        check(!bgm::parseChatLogQuestion("12/28 18:45:00.123  [5. bgm7a3f1c] Oda: [BGM:illidan#a1b2c3] no snapshot yet", "", q),
+              "chat bridge: channel line rejected when own character name is unknown");
+        check(bgm::parseChatLogQuestion("12/28 18:45:01.000  |Hchannel:channel:5|h[5. bgm7a3f1c]|h |Hplayer:Oda-Realm|h[Oda-Realm]|h: [BGM:illidan#dead01] hi", "Oda", q) &&
+                  q.bot == "illidan" && q.tag == "dead01" && q.channel == "bgm7a3f1c" && q.question == "hi",
+              "chat bridge: linked channel line with #tag accepted for own character");
     }
 
     // 2. Optional config file.
@@ -875,9 +891,21 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         check(!secondNoForce && msg.find("--force") != std::string::npos,
               "install-addon: refuses to overwrite without --force");
 
+        writeFile(fakeAddonSrc / "Answers.lua", "BlackGrokMountainAnswers = {}\n");
+        const std::string savedAnswers = "BlackGrokMountainAnswers = { { tag = \"abc123\", answer = \"keep me\" } }\n";
+        writeFile(installedDir / "Answers.lua", savedAnswers);
         const bool thirdForce = installAddon(wowDir.string(), exeDir, true, msg, fakeAddonSrc);
+        std::string afterAnswers;
+        {
+            std::ifstream ain(installedDir / "Answers.lua", std::ios::binary);
+            std::ostringstream ass;
+            ass << ain.rdbuf();
+            afterAnswers = ass.str();
+        }
         check(thirdForce && fs::is_regular_file(wowDir / "_forever_" / "Interface" / "AddOns" / "OtherAddon" / "keep.txt"),
               "install-addon: overwrites with --force and leaves other addons untouched");
+        check(afterAnswers == savedAnswers,
+              "install-addon: --force preserves existing Answers.lua contents");
 
         std::error_code ec;
         fs::remove_all(tmpRoot, ec);
@@ -1252,6 +1280,46 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         check(parsed && only.bots.size() == 2 && only.activeBot == "guide" &&
                   only.bots[0].kind == bgm::BotKind::Demo && only.bots[1].id == "guide",
               "config: builtin_bots = false keeps only configured bots and Demo / Offline");
+    }
+
+    // Answers.lua writer: escaping, long text, 20-item cap, atomic rename, round-trip.
+    {
+        const fs::path tmp = makeTempDir("answers-writer");
+        const fs::path ansFile = tmp / "BlackGrokMountain" / "Answers.lua";
+        bgm::AnswersStore store;
+        std::string longBody(4500, 'A');
+        longBody += "\nLine 2 with \"quotes\" and \\backslash\\ and\ttab.";
+        for (int i = 0; i < 25; ++i) {
+            bgm::AnswerRecord r;
+            char tagBuf[16];
+            std::snprintf(tagBuf, sizeof(tagBuf), "%06x", i + 1);
+            r.tag = tagBuf;
+            r.bot = "illidan";
+            r.botName = "Illidan";
+            r.question = "Question \"" + std::to_string(i) + "\"\nwith newline";
+            r.answer = (i == 24) ? longBody : ("Answer " + std::to_string(i));
+            r.time = 1798500000 + i;
+            store.add(std::move(r));
+        }
+        std::string err;
+        const bool saved = store.save(ansFile, err);
+        fs::path tmpSibling = ansFile;
+        tmpSibling += ".tmp";
+        check(saved && fs::is_regular_file(ansFile) && !fs::exists(tmpSibling),
+              "answers writer: atomic rename writes Answers.lua and leaves no .tmp file");
+        check(store.records().size() == bgm::AnswersStore::kMaxAnswers && store.records().front().tag == "000006",
+              "answers writer: caps stored answers at 20 (oldest evicted)");
+
+        bgm::AnswersStore reloaded;
+        reloaded.loadIfPresent(ansFile);
+        check(reloaded.records().size() == 20 &&
+                  reloaded.records().back().tag == "000019" &&
+                  reloaded.records().back().answer == longBody &&
+                  reloaded.records().back().question == "Question \"24\"\nwith newline",
+              "answers writer: quotes, backslashes, newlines, tabs and >4KB text round-trip cleanly");
+
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
     }
 
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";

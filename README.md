@@ -17,7 +17,7 @@ A sister Hermes addon is planned.
 Ships as a single **Linux AppImage** and a single **portable Windows `.exe`**,
 built from the same C++20 source.
 
-> **Status: v0.8.0.** Docked click-through answer box over the in-game `/bgm` panel (no `/reload` needed to read live answers), plus the **Get answer** (`/reload`) fallback and reliable repeated **Ctrl+Shift+G** global hotkey toggling on X11.
+> **Status: v0.9.0.** Questions leave the game through a pixel strip the HUD reads from the WoW window, because WoW Forever stopped writing the chat log. The opacity slider fades only backgrounds, a separate Text slider sets text brightness, and the HUD has a round app icon.
 >
 > **v0.6.2.** Ask your Grok Bot assistants from the desktop HUD: **Ctrl+Shift+G** shows it with the cursor already in its input box, so press the hotkey, type, and press Enter. The question goes to the chosen bot through Discord, and the answer appears on the HUD. The in-game panel searches the bundled quest list, is resizable, and has a tidy footer. Each question attaches matching bundled quest and NPC locations along with Wowhead lookups. Both minimap buttons sit on the edge of the minimap ring, right-click switches bots, and the in-game panel is see-through like the chat window.
 >
@@ -80,6 +80,18 @@ Press **Ctrl+Shift+G**. The HUD appears with keyboard focus in its input box.
 Type the question and press **Enter**. The HUD sends it to the chosen bot
 through Discord with your zone, coordinates, quest log, level, and class, and
 shows the answer. The HUD has to be running (see auto-start below).
+
+### Pixel bridge (v0.9.0)
+
+WoW Forever stopped flushing `Logs/WoWChatLog.txt`, so the chat-channel send path is gone, and so are the **Get answer** button and every `ReloadUI()`.
+
+When you press Enter in the `/bgm` panel, the addon paints a strip of solid colour cells along the top edge of the screen. Each cell is one of eight colours and carries 3 bits. The HUD finds the WoW window and reads that small band about 15 times a second, then decodes the question, the bot, and the panel rectangle. Panel open/close and `/bgm dock` use the same strip. The HUD only reads pixels; it never sends input to the game.
+
+The answer still appears in the docked click-through box over the panel, or in the HUD.
+
+### Background opacity and text brightness (v0.9.0)
+
+The windows use per-pixel alpha. The opacity slider (20-100%) changes only backgrounds: the window, bubbles, the input box, and the docked box. Text stays fully opaque, with a light dark shadow so it stays readable over bright ground. The **Text** slider next to the opacity control sets text brightness from 60% to 100% (default 100). Both are saved in `config.ini` as `opacity` and `text_brightness`.
 
 ### Docked live answers over the in-game panel (v0.8.0)
 
@@ -392,7 +404,7 @@ Each bot is a `[bot.<id>]` section:
 | `auth_header` | Optional header name for the key (default `Authorization: Bearer <key>`). |
 | `timeout` | Request timeout in seconds (default 60). |
 
-Global keys: `opacity`, `active_bot`, `wow_root`, `watch_mode`, `auto_wowhead`, `builtin_bots`, `ah_api_url`, `armory_url`, `warcraftlogs_url`, `hud_hotkey` (default `Ctrl+Shift+G`).
+Global keys: `opacity`, `text_brightness`, `active_bot`, `wow_root`, `watch_mode`, `auto_wowhead`, `builtin_bots`, `ah_api_url`, `armory_url`, `warcraftlogs_url`, `hud_hotkey` (default `Ctrl+Shift+G`).
 
 Every question carries a compact context block: character, level, class, zone,
 coordinates, active quests, and recent combat events.

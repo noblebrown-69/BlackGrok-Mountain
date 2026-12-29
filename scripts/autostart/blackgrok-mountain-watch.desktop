@@ -4,5 +4,6 @@ Name=BlackGrok Mountain watcher
 Comment=Starts the BlackGrok Mountain HUD hidden and waits for WoW. Ctrl+Shift+G shows or hides it.
 Exec=blackgrok-mountain --watch-wow
 Terminal=false
+Icon=blackgrok-mountain
 X-GNOME-Autostart-enabled=true
 NoDisplay=true

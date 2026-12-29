@@ -43,6 +43,7 @@
 #include "discord_client.hpp"
 #include "combat_log.hpp"
 #include "chat_bridge.hpp"
+#include "pixel_bridge.hpp"
 #include "answers_writer.hpp"
 #include "hud.hpp"
 #include "saved_vars.hpp"
@@ -1385,6 +1386,62 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         check(bgm::parseAppConfig("dock_enabled = false\ndock_offset_x = -12\ndock_offset_y = 18\n", dc, derr) &&
                   !dc.dockEnabled && dc.dockOffsetX == -12 && dc.dockOffsetY == 18,
               "dock: config parses dock_enabled, dock_offset_x, and dock_offset_y");
+    }
+
+    // Pixel bridge: decode the golden cell vector produced by the Lua addon encoder.
+    {
+        std::vector<std::uint8_t> cells;
+        for (const char* cand : {"tests/pixel_golden_cells.txt", "../tests/pixel_golden_cells.txt"}) {
+            std::ifstream in(cand);
+            if (!in) continue;
+            int v;
+            while (in >> v) cells.push_back(static_cast<std::uint8_t>(v));
+            break;
+        }
+        if (cells.empty()) {
+            std::cout << "[skip] pixel golden vector not found from this working directory\n";
+        } else {
+            std::vector<std::uint8_t> frame;
+            bgm::PixelFrame f;
+            const bool ok = bgm::cellsToFrame(cells, frame) && bgm::decodePixelFrame(frame, f) &&
+                            f.type == bgm::PixelMsgType::Question && f.seq == 7 && f.bot == 2 &&
+                            f.payload.size() == 32 && f.payload.substr(8) == "Where is Mankrik's wife?";
+            ++checks;
+            failures += !ok;
+            std::cout << (ok ? "[ok]   " : "[fail] ")
+                      << "pixel bridge: Lua golden cell vector decodes to seq 7, bot 2, question text\n";
+            bgm::PixelFrame g = f;
+            const auto re = bgm::frameToCells(bgm::encodePixelFrame(g));
+            ++checks;
+            failures += !(re == cells);
+            std::cout << ((re == cells) ? "[ok]   " : "[fail] ")
+                      << "pixel bridge: C++ encoder reproduces the Lua golden cells\n";
+            bool allOk = true;
+            for (int pitch : {5, 8, 11}) {
+                const int W = 1100;
+                const int cols = W / pitch;
+                const int rows = static_cast<int>((cells.size() + cols - 1) / cols);
+                bgm::RgbImage im;
+                im.w = W;
+                im.h = rows * pitch + 4;
+                im.rgb.assign(static_cast<std::size_t>(im.w) * im.h * 3, 40);
+                for (std::size_t i = 0; i < cells.size(); ++i) {
+                    const int c = static_cast<int>(i) % cols, r = static_cast<int>(i) / cols;
+                    for (int y = 0; y < pitch; ++y) for (int x = 0; x < pitch; ++x) {
+                        const std::size_t p = (static_cast<std::size_t>(r * pitch + y) * W + c * pitch + x) * 3;
+                        im.rgb[p] = (cells[i] & 4) ? 230 : 20;
+                        im.rgb[p + 1] = (cells[i] & 2) ? 230 : 20;
+                        im.rgb[p + 2] = (cells[i] & 1) ? 230 : 20;
+                    }
+                }
+                bgm::PixelFrame d;
+                allOk = allOk && bgm::decodePixelStrip(im, d) && d.seq == 7 && d.payload == f.payload;
+            }
+            ++checks;
+            failures += !allOk;
+            std::cout << (allOk ? "[ok]   " : "[fail] ")
+                      << "pixel bridge: strip decodes from rendered pixels at 5, 8 and 11 px pitch\n";
+        }
     }
 
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";

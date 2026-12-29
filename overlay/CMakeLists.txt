@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(blackgrok-mountain VERSION 0.8.0 LANGUAGES CXX)
+project(blackgrok-mountain VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -75,12 +75,15 @@ add_executable(blackgrok-mountain
     src/watcher.cpp
     src/hotkey.cpp
     src/wow_process.cpp
-    src/dock.cpp)
+    src/dock.cpp
+    src/pixel_bridge.cpp
+    src/pixel_capture.cpp)
 target_compile_definitions(blackgrok-mountain PRIVATE BGM_VERSION="${PROJECT_VERSION}")
 target_link_libraries(blackgrok-mountain PRIVATE bgm_imgui OpenGL::GL)
 
 # ---- HTTP: libcurl on Linux, WinHTTP (system DLL) on Windows -----------------
 if(WIN32)
+    target_sources(blackgrok-mountain PRIVATE windows/blackgrok-mountain.rc)
     target_compile_definitions(blackgrok-mountain PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS SDL_MAIN_HANDLED)
     target_link_libraries(blackgrok-mountain PRIVATE winhttp ws2_32)
     # Static runtime keeps the portable .exe free of redistributable DLLs.

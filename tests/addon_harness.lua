@@ -27,8 +27,11 @@ function Frame:IsShown() return self.shown end
 function Frame:RegisterEvent(e) self.events[e] = true end
 function Frame:CreateTexture()
     local t = setmetatable({ shown = true, scripts = {}, events = {} }, Frame)
+    t.parentFrame = self
+    frames[#frames + 1] = t
     return t
 end
+function Frame:SetColorTexture(r, g, b, a) self.rgba = { r, g, b, a } end
 function Frame:CreateFontString()
     local fs = setmetatable({ shown = true, scripts = {}, events = {}, text = "" }, Frame)
     frames[#frames + 1] = fs
@@ -221,82 +224,103 @@ check(btn:IsShown(), "/bgm minimap restores a button that is hidden even when th
 pt = btn.points
 check(pt and math.abs(math.sqrt(pt[4] ^ 2 + pt[5] ^ 2) - 78) < 0.01, "/bgm minimap puts the button back on the edge")
 
--- asking from the panel: joins private channel, sends tagged CHANNEL msg, flushes chat log
-check(logging == true, "login turns on chat logging")
-local chanName, chanPass = BGM.ChannelInfo()
-check(chanName:match("^bgm%x%x%x%x%x%x%x%x$") ~= nil and chanPass:match("^%x%x%x%x%x%x%x%x$") ~= nil,
-      "channel name is per-character bgm<8hex> with password stored in SavedVariables")
-check(joinedChannels[chanName] ~= nil and joinedChannels[chanName].pass == chanPass,
-      "login joins private channel with password")
-check(#removedChannels >= 2 and removedChannels[1].chan == chanName,
-      "private channel is hidden from chat frames via ChatFrame_RemoveChannel")
+-- asking from the panel: paints the question into the pixel strip; no chat at all
+local function stripCells()
+    local strip = BlackGrokMountainPixelStrip
+    if not strip or not strip:IsShown() then return nil end
+    local cells = {}
+    for _, f in ipairs(frames) do
+        if f.parentFrame == strip and f.shown and f.rgba and f.points then
+            local x, y = f.points[4] or 0, -(f.points[5] or 0)
+            local c = (f.rgba[1] >= 0.5 and 4 or 0) + (f.rgba[2] >= 0.5 and 2 or 0) + (f.rgba[3] >= 0.5 and 1 or 0)
+            cells[#cells + 1] = { x = x, y = y, c = c }
+        end
+    end
+    table.sort(cells, function(p, q) if math.abs(p.y - q.y) > 0.5 then return p.y < q.y end return p.x < q.x end)
+    local out = {}
+    for _, c in ipairs(cells) do out[#out + 1] = c.c end
+    return out
+end
 
-local getBtn = BlackGrokMountainGetAnswerButton
-check(getBtn ~= nil and not getBtn:IsShown(), "Get answer button starts hidden when nothing is pending")
+-- Decodes strip cells back to a frame: returns type, seq, bot, payload string.
+local function decodeStrip()
+    local cells = stripCells()
+    if not cells or #cells < 8 then return nil end
+    for i = 1, 4 do if cells[i] ~= 7 or cells[i + 4] ~= 0 then return nil end end
+    local bytes, acc, bits = {}, 0, 0
+    for i = 9, #cells do
+        acc = acc * 8 + cells[i]
+        bits = bits + 3
+        while bits >= 8 do
+            bits = bits - 8
+            local div = 2 ^ bits
+            bytes[#bytes + 1] = math.floor(acc / div) % 256
+            acc = acc % div
+        end
+    end
+    if #bytes < 11 or bytes[1] ~= 0xB6 or bytes[2] ~= 0x47 then return nil end
+    local len = bytes[9]
+    local payload = {}
+    for i = 1, len do payload[#payload + 1] = string.char(bytes[9 + i]) end
+    return { kind = bytes[4], seq = bytes[5], bot = bytes[6], page = bytes[7], pages = bytes[8], payload = table.concat(payload) }
+end
+
+local evFrame
+for _, f in ipairs(frames) do if f.scripts.OnUpdate and f.events and f.events.PLAYER_LOGIN then evFrame = f end end
+check(evFrame ~= nil, "pixel: event frame drives the strip with OnUpdate")
+local function tick(sec) if evFrame then evFrame.scripts.OnUpdate(evFrame, sec) end end
+
+check(BlackGrokMountainGetAnswerButton == nil, "Get answer button is gone")
+check(stripCells() == nil, "pixel: strip is hidden when nothing is queued")
 
 local box = BlackGrokMountainSearch
-logCalls = {}
 box:SetText("Is this working?")
 box.scripts.OnEnterPressed(box)
-check(#sent == 1 and sent[1].kind == "CHANNEL" and sent[1].target == joinedChannels[chanName].idx,
-      "Enter sends question to private CHANNEL index")
-local tag1 = sent[1].msg:match("^%[BGM:blackgrok#(%x%x%x%x%x%x)%] Is this working%?$")
-check(tag1 ~= nil, "channel message carries [BGM:<bot>#<6hex>] tag (got " .. tostring(sent[1].msg) .. ")")
+tick(0.01)
+local st = BlackGrokMountainPixelStrip
+local n = 0
+for _, f in ipairs(frames) do if st and f.parentFrame == st then n = n + 1 end end
+local d = decodeStrip()
+check(d ~= nil and d.kind == 1, "pixel: Enter paints a question frame in the strip (type 1)")
+check(d ~= nil and d.payload:sub(9) == "Is this working?", "pixel: question text round-trips through the cells")
+check(d ~= nil and d.bot == 1, "pixel: bot index 1 is the first bot (got " .. tostring(d and d.bot) .. ")")
+check(#sent == 0, "pixel: sending a question sends no chat")
+local seq1 = d and d.seq
+check(BGM.HasPending() and #BGM.PendingQuestions() == 1, "pending question is saved in SavedVariables")
 
--- Verify flush toggle: false followed by true
-local sawFalseTrue = false
-for i = 1, #logCalls - 1 do
-    if logCalls[i] == false and logCalls[i + 1] == true then sawFalseTrue = true end
-end
-check(sawFalseTrue and logging == true, "send flushes chat log via LoggingChat(false) -> LoggingChat(true)")
-check(BGM.HasPending() and #BGM.PendingQuestions() == 1 and BGM.PendingQuestions()[1].tag == tag1,
-      "pending question and tag are saved in SavedVariables")
-check(getBtn:IsShown(), "Get answer button appears once a question is pending")
-check(panel.answerText and panel.answerText:IsShown() and panel.answerText:GetText():find("Pending #" .. tag1, 1, true) ~= nil,
-      "panel displays pending question while waiting")
+-- golden vector: fixed frame -> fixed cells, shared with the C++ decoder test
+local rect = string.char(0x04, 0x67, 0x09, 0xc4, 0x0d, 0xec, 0x0c, 0xa3)
+local golden = BGM.PixelCells(BGM.PixelFrame(1, 7, 2, 0, 1, rect .. "Where is Mankrik's wife?"))
+local gf = io.open("tests/pixel_golden_cells.txt", "w")
+gf:write(table.concat(golden, " "), "\n")
+gf:close()
+check(#golden == 123 and golden[1] == 7 and golden[5] == 0, "pixel: golden vector has the 4-white/4-black preamble")
 
--- Clicking Get answer sets reloadedForAnswer and calls ReloadUI()
-getBtn.scripts.OnClick(getBtn)
-check(reloadCount == 1 and BlackGrokMountainDB.reloadedForAnswer == true,
-      "Get answer button calls ReloadUI() and marks reloadedForAnswer")
-
--- Simulate answer arriving in Answers.lua on reload
-BlackGrokMountainAnswers = {
-    {
-        tag = tag1,
-        bot = "blackgrok",
-        botName = "BlackGrok",
-        question = "Is this working?",
-        answer = "Yes, loud and clear.",
-        time = 1798509000,
-    },
-}
-local newCount = BGM.SyncAnswers()
-check(newCount == 1 and not BGM.HasPending(), "SyncAnswers matches tag across reload and clears pending state")
-BGM.RefreshResults("")
-check(not getBtn:IsShown(), "Get answer button hides once pending questions are answered")
-check(panel.answerText:IsShown() and panel.answerText:GetText():find("[NEW]", 1, true) ~= nil and
-      panel.answerText:GetText():find("Yes, loud and clear.", 1, true) ~= nil,
-      "panel renders new answer clearly marked [NEW]")
-
--- Closing the panel marks answers as seen
-panel.scripts.OnHide(panel)
-check(not BGM.IsNewAnswer(BlackGrokMountainAnswers[1]), "closing the panel marks shown answers as seen")
-BlackGrokMountainAnswers = {}
-BlackGrokMountainDB.pending = {}
+-- pages advance and the strip clears after the queue drains
+for _ = 1, 40 do tick(0.5) end
+check(stripCells() == nil, "pixel: strip clears after the message has been shown")
 
 -- Switching bots routes to the new bot
 btn.scripts.OnClick(btn, "RightButton")
 box:SetText("And now?")
 box.scripts.OnEnterPressed(box)
-check(sent[#sent].msg:find("^%[BGM:donald#%x%x%x%x%x%x.*%] And now%?$") ~= nil,
-      "after switching bots Enter tags the new bot")
+tick(0.01)
+d = decodeStrip()
+check(d ~= nil and d.kind == 1 and d.bot == 2 and d.payload:sub(9) == "And now?",
+      "after switching bots Enter paints the new bot index")
+check(d ~= nil and d.seq ~= seq1, "pixel: each message gets a new sequence number")
 check(panel.hint and panel.hint:GetText():find("Donald", 1, true) ~= nil, "footer hint follows the selected bot")
 btn.scripts.OnClick(btn, "RightButton")
 btn.scripts.OnClick(btn, "RightButton")
+for _ = 1, 40 do tick(0.5) end
 slash("ask hello there")
-check(sent[#sent].msg:find("^%[BGM:blackgrok#%x%x%x%x%x%x.*%] hello there$") ~= nil,
-      "/bgm ask sends a tagged channel message")
+tick(0.01)
+d = decodeStrip()
+out("askdbg " .. tostring(d and d.kind) .. " " .. tostring(d and d.bot) .. " " .. tostring(d and d.payload:sub(9)) .. " bot=" .. BGM.CurrentBot().id)
+check(d ~= nil and d.kind == 1 and d.bot == 1 and d.payload:sub(9) == "hello there",
+      "/bgm ask paints a question frame")
+check(#sent == 0, "/bgm ask sends no chat")
+for _ = 1, 40 do tick(0.5) end
 BlackGrokMountainDB.pending = {}
 
 -- opacity
@@ -357,8 +381,8 @@ end
 check(shownRows >= 2, "panel shows result rows for Mankrik (" .. shownRows .. ")")
 local hintFound, statusFound = false, false
 for _, f in ipairs(frames) do
-    local t = f.text or ""
-    if t:find("Ctrl+Shift+G", 1, true) and t:find("/reload", 1, true) then hintFound = true end
+    local t = type(f.text) == "string" and f.text or ""
+    if t:find("Ctrl+Shift+G", 1, true) and t:find("over this panel", 1, true) then hintFound = true end
     if t:find("match", 1, true) and t:find("You are in The Barrens", 1, true) then statusFound = true end
 end
 check(hintFound, "panel shows the HUD hotkey hint")
@@ -509,38 +533,52 @@ panel.GetEffectiveScale = function() return 1.0 end
 panel.left, panel.top = 100, 900
 panel:SetSize(400, 360)
 
-local sentBefore = #sent
 BGM.SendQuestion("Where is Mankrik?")
-check(#sent == sentBefore + 1 and sent[#sent].msg:find("@%d+,%d+,%d+,%d+%] Where is Mankrik%?") ~= nil,
-      "dock: SendQuestion embeds @x,y,w,h rect in the wire tag")
+tick(0.01)
+d = decodeStrip()
+local rectOk = false
+if d and d.kind == 1 then
+    local x = d.payload:byte(1) * 256 + d.payload:byte(2)
+    rectOk = x > 0 and x < 10000 and d.payload:sub(9) == "Where is Mankrik?"
+end
+check(rectOk, "dock: question frame carries the panel results rect")
 
 -- Dragging / resizing does NOT emit chat spam
-local beforeDrag = #sent
 panel.left, panel.top = 250, 820
 panel.scripts.OnDragStop(panel)
-check(#sent == beforeDrag, "dock: moving panel does not spam chat")
+check(#sent == 0, "dock: moving panel sends no chat")
 
 -- Panel hide/show emits panel=close / panel=open markers
-local beforeHide = #sent
+for _ = 1, 40 do tick(0.5) end
 if panel.scripts.OnHide then panel.scripts.OnHide(panel) end
-check(#sent == beforeHide + 1 and sent[#sent].msg == "[BGM:panel=close]",
-      "dock: hiding panel sends [BGM:panel=close]")
-local beforeShow = #sent
+tick(0.01)
+d = decodeStrip()
+check(d ~= nil and d.kind == 3, "dock: hiding panel paints a panel-close frame")
+for _ = 1, 40 do tick(0.5) end
 if panel.scripts.OnShow then panel.scripts.OnShow(panel) end
-check(#sent == beforeShow + 1 and sent[#sent].msg:match("^%[BGM:panel=open@%d+,%d+,%d+,%d+%]$") ~= nil,
-      "dock: showing panel sends [BGM:panel=open@x,y,w,h]")
+tick(0.01)
+d = decodeStrip()
+check(d ~= nil and d.kind == 2 and #d.payload == 8, "dock: showing panel paints a panel-open frame with rect")
 
 -- /bgm dock off, on, nudge
+for _ = 1, 40 do tick(0.5) end
 SlashCmdList.BLACKGROKMOUNTAIN("dock off")
-check(not BGM.DockEnabled() and sent[#sent].msg == "[BGM:dock=off]",
-      "dock: /bgm dock off disables dock and notifies HUD")
+tick(0.01)
+d = decodeStrip()
+check(not BGM.DockEnabled() and d ~= nil and d.kind == 5, "dock: /bgm dock off disables dock and notifies HUD")
+for _ = 1, 40 do tick(0.5) end
 SlashCmdList.BLACKGROKMOUNTAIN("dock on")
-check(BGM.DockEnabled() and sent[#sent].msg:match("^%[BGM:dock=on") ~= nil,
-      "dock: /bgm dock on enables dock and notifies HUD")
+tick(0.01)
+d = decodeStrip()
+check(BGM.DockEnabled() and d ~= nil and d.kind == 4, "dock: /bgm dock on enables dock and notifies HUD")
+for _ = 1, 40 do tick(0.5) end
 SlashCmdList.BLACKGROKMOUNTAIN("dock nudge -10 14")
+tick(0.01)
+d = decodeStrip()
 local ox, oy = BGM.DockOffset()
-check(ox == -10 and oy == 14 and sent[#sent].msg == "[BGM:nudge=-10,14]",
-      "dock: /bgm dock nudge saves offset and notifies HUD")
+check(ox == -10 and oy == 14 and d ~= nil and d.kind == 6 and d.payload == string.char(0xff, 0xf6, 0x00, 0x0e),
+      "dock: /bgm dock nudge saves offset and paints i16 nudge")
+check(#sent == 0, "dock: no chat messages were sent at all")
 
 out(passed .. "/" .. (passed + failed) .. " harness checks passed")
 os.exit(failed == 0 and 0 or 1)

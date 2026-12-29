@@ -4,6 +4,7 @@
 #include <SDL_opengl.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -20,6 +21,7 @@
 
 #include "bot_router.hpp"
 #include "combat_log.hpp"
+#include "chat_bridge.hpp"
 #include "saved_vars.hpp"
 #include "watcher.hpp"
 #include "wow_lookup.hpp"
@@ -242,6 +244,9 @@ struct App {
     std::string snapshotAge;
 
     std::unique_ptr<CombatLogTail> tail;
+    std::unique_ptr<ChatLogTail> chatLog;
+    bool gameQuestionSeen = false;
+    bool showForGameQuestion = false;
 
     std::unique_ptr<BotWorker> worker;
     std::vector<ChatEntry> chat;
@@ -285,6 +290,8 @@ void refreshSources(App& app, bool force, double nowSeconds) {
         app.foreverDir = d.foreverDir;
         app.tail = d.foreverDir.empty() ? nullptr
                                         : std::make_unique<CombatLogTail>(d.foreverDir / "Logs");
+        app.chatLog = d.foreverDir.empty() ? nullptr
+                                           : std::make_unique<ChatLogTail>(d.foreverDir / "Logs" / "WoWChatLog.txt");
         app.snapshotPath.clear();
     }
     const fs::path newest = d.snapshots.empty() ? fs::path() : d.snapshots.front();
@@ -355,7 +362,41 @@ void submit(App& app, const std::string& text) {
     app.scrollToBottom = true;
 }
 
+const BotProfile& botForGameQuestion(App& app, const std::string& id) {
+    if (!id.empty()) {
+        for (std::size_t i = 0; i < app.config.bots.size(); ++i) {
+            const BotProfile& b = app.config.bots[i];
+            std::string name = b.name;
+            for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (b.id == id || name == id) return b;
+        }
+    }
+    return app.bot();
+}
+
+// Chat-log bridge: questions typed in the in-game panel arrive as tagged
+// whispers in Logs/WoWChatLog.txt. Route each to the chosen persona.
+void pollGameChat(App& app) {
+    if (!app.chatLog) return;
+    const std::vector<std::string> lines = app.chatLog->poll();
+    const std::string own = app.hasSnapshot ? app.snapshot.name : std::string();
+    for (const auto& line : lines) {
+        GameQuestion q;
+        if (!parseChatLogQuestion(line, own, q)) continue;
+        const BotProfile& bot = botForGameQuestion(app, q.bot);
+        app.chat.push_back({ChatEntry::Who::User, "You (in game)", q.question, false, 0, {}, {}});
+        const std::uint64_t id = app.worker->ask(bot, q.question, currentContext(app), app.lookupConfig());
+        app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}});
+        app.scrollToBottom = true;
+        app.gameQuestionSeen = true;
+        app.showForGameQuestion = true;
+        std::cout << "chat-bridge: question from game -> " << bot.name << ": " << q.question << std::endl;
+    }
+}
+
 void collectReplies(App& app) {
+    const std::size_t before = app.chat.size();
+    (void)before;
     std::vector<BotReply> replies;
     app.worker->collect(replies);
     for (const auto& r : replies) {
@@ -364,6 +405,8 @@ void collectReplies(App& app) {
                 e.pending = false;
                 e.text = r.text;
                 if (!r.ok) e.who = ChatEntry::Who::Note;
+                if (e.speaker != "You")
+                    std::cout << "chat-bridge: reply from " << e.speaker << ": " << r.text << std::endl;
             }
         }
         app.scrollToBottom = true;
@@ -1160,6 +1203,11 @@ int runHud(const HudOptions& opts) {
         if (elapsed - app.lastPoll > 1.0) {
             app.lastPoll = elapsed;
             refreshSources(app, false, elapsed);
+        }
+        pollGameChat(app);
+        if (app.showForGameQuestion) {
+            app.showForGameQuestion = false;
+            if (!app.visible) setVisible(true);
         }
         collectReplies(app);
 

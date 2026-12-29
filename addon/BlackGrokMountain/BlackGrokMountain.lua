@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.4.0"
+local VERSION = "0.5.0"
 local PREFIX = "|cffd8a657BlackGrok Mountain|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -15,7 +15,17 @@ local HUD_START = "blackgrok-mountain --watch-wow"
 local MAX_BAGS = 5          -- backpack (0) plus four equipped bags
 local EQUIP_SLOTS = 19      -- head through tabard
 local MAX_RESULTS = 6
-local MINIMAP_RADIUS = 80
+-- LibDBIcon-style placement: the button center sits on the minimap ring
+-- (half the minimap size plus a few pixels), like Questie's icon.
+local MINIMAP_EDGE = 8
+local DEFAULT_OPACITY = 30   -- percent; chat-window-like, see-through
+
+-- Personas the HUD knows (config.ini [bot.<id>]). Right-click cycles them.
+local BOTS = {
+    { id = "blackgrok", name = "BlackGrok" },
+    { id = "donald", name = "Donald" },
+    { id = "ultron", name = "Ultron" },
+}
 
 local BGM = {}
 _G.BlackGrokMountain = BGM   -- exposed for the offline test harness
@@ -317,7 +327,7 @@ function BGM.TooltipLines()
         "|cffd8a657BlackGrok Mountain|r",
         "|cffffffffLeft-click|r to open the quest panel.",
         "|cffffffffDrag|r to move this button around the minimap.",
-        "|cffffffffRight-click|r to hide this button (/bgm minimap shows it).",
+        "|cffffffffRight-click|r to switch which bot answers your questions.",
         " ",
         "|cffd8a657Desktop HUD hotkey:|r |cffffffff" .. HUD_HOTKEY .. "|r",
         "Press |cffffffff" .. HUD_HOTKEY .. "|r to show or hide the BlackGrok HUD.",
@@ -328,13 +338,76 @@ function BGM.TooltipLines()
 end
 
 function BGM.PanelHint()
-    return "Desktop HUD: press |cffffffff" .. HUD_HOTKEY .. "|r to show or hide it. " ..
-        "Start it with |cffffffff" .. HUD_START .. "|r or enable auto-start at login."
+    return "Enter sends your question to |cffffffff" .. BGM.CurrentBot().name .. "|r; the answer shows on the desktop HUD (" ..
+        HUD_HOTKEY .. "). Right-click the minimap button to switch bots."
+end
+
+-- ---------------------------------------------------------------- chat-log bridge
+
+local statusText
+
+-- The addon cannot use the network. On Enter it whispers a tagged line to the
+-- player's own character; with chat logging on, the client writes it to
+-- Logs/WoWChatLog.txt, which the desktop HUD tails and sends to the bot.
+function BGM.BotIndex()
+    local i = tonumber(db().bot) or 1
+    if i < 1 or i > #BOTS then i = 1 end
+    return i
+end
+
+function BGM.CurrentBot()
+    return BOTS[BGM.BotIndex()]
+end
+
+function BGM.CycleBot()
+    db().bot = BGM.BotIndex() % #BOTS + 1
+    local bot = BGM.CurrentBot()
+    if statusText then
+        statusText:SetText("Asking |cffd8a657" .. bot.name .. "|r. Press Enter to send; the answer shows on the HUD.")
+    end
+    return bot
+end
+
+function BGM.EnableChatLog()
+    if type(LoggingChat) ~= "function" then return false end
+    if not safe(LoggingChat) then safe(LoggingChat, true) end
+    return safe(LoggingChat) and true or false
+end
+
+local function bridgeTarget()
+    local name = safe(UnitName, "player")
+    local realm = safe(GetRealmName)
+    if name and realm and realm ~= "" then
+        return name .. "-" .. (realm:gsub("%s+", ""))
+    end
+    return name
+end
+
+-- Sends the question through the chat log. Returns the status line to show.
+function BGM.SendQuestion(text)
+    text = trim(text)
+    if text == "" then return nil end
+    text = text:gsub("|", "")
+    local bot = BGM.CurrentBot()
+    local logging = BGM.EnableChatLog()
+    local target = bridgeTarget()
+    if type(SendChatMessage) ~= "function" or not target then
+        return "Could not send: chat is unavailable on this client."
+    end
+    local ok = pcall(SendChatMessage, "[BGM:" .. bot.id .. "] " .. text, "WHISPER", nil, target)
+    if not ok then
+        return "Could not send the question. Try again."
+    end
+    local msg = "Sent to " .. bot.name .. ", answer on your HUD (" .. HUD_HOTKEY .. ")."
+    if not logging then
+        msg = msg .. " Chat logging is off: type /chatlog once."
+    end
+    return msg
 end
 
 -- ---------------------------------------------------------------- panel
 
-local panel, searchBox, statusText, resultLines
+local panel, searchBox, resultLines
 
 local function setShown(frame, shown)
     if not frame then return end
@@ -391,7 +464,7 @@ function BGM.RefreshResults(query)
         local n = type(BlackGrokMountainQuestData) == "table" and #BlackGrokMountainQuestData or 0
         msg = string.format("Type a quest, NPC, or place, e.g. Mankrik. %d bundled entries.", n)
     elseif total == 0 then
-        msg = "No bundled match for \"" .. q .. "\". Ask the desktop HUD (" .. HUD_HOTKEY .. ") for a live lookup."
+        msg = "Press |cffffffffEnter|r to ask |cffd8a657" .. BGM.CurrentBot().name .. "|r: answer on your HUD."
     else
         msg = string.format("%d match%s for \"%s\"%s", total, total == 1 and "" or "es", q,
             total > #results and string.format(" (showing %d)", #results) or "")
@@ -400,6 +473,40 @@ function BGM.RefreshResults(query)
         statusText:SetText(msg .. "   |cff9c8d7a" .. BGM.PlayerLocation() .. "|r")
     end
     return results, total
+end
+
+local panelBg
+local opacitySlider, showBox
+
+function BGM.Opacity()
+    local v = tonumber(db().opacity)
+    if not v then v = DEFAULT_OPACITY end
+    if v < 0 then v = 0 elseif v > 100 then v = 100 end
+    return v
+end
+
+function BGM.SetOpacity(v)
+    v = tonumber(v)
+    if not v then return nil end
+    if v < 0 then v = 0 elseif v > 100 then v = 100 end
+    v = math.floor(v + 0.5)
+    db().opacity = v
+    if panelBg and panelBg.SetColorTexture then
+        panelBg:SetColorTexture(0.02, 0.02, 0.02, v / 100)
+    elseif panelBg and panelBg.SetTexture then
+        panelBg:SetTexture(0.02, 0.02, 0.02, v / 100)
+    end
+    if opacitySlider and opacitySlider.SetValue and safe(opacitySlider.GetValue, opacitySlider) ~= v then
+        opacitySlider:SetValue(v)
+    end
+    return v
+end
+
+local function shadow(fs)
+    if fs and fs.SetShadowOffset then
+        safe(fs.SetShadowOffset, fs, 1, -1)
+        safe(fs.SetShadowColor, fs, 0, 0, 0, 0.9)
+    end
 end
 
 local function makePanel()
@@ -414,14 +521,17 @@ local function makePanel()
     panel:RegisterForDrag("LeftButton")
     panel:SetScript("OnDragStart", function(self) self:StartMoving() end)
     panel:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
-    paint(panel, 0.07, 0.06, 0.05, 0.94)
+    panelBg = paint(panel, 0.02, 0.02, 0.02, BGM.Opacity() / 100)
+    -- No heavy border: a faint one-pixel edge only, so the game shows through.
     if panel.SetBackdrop then
-        safe(panel.SetBackdrop, panel, { edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 12 })
+        safe(panel.SetBackdrop, panel, { edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
+        if panel.SetBackdropBorderColor then safe(panel.SetBackdropBorderColor, panel, 0.85, 0.65, 0.34, 0.25) end
     end
 
     local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -12)
     title:SetText("|cffd8a657BlackGrok Mountain|r")
+    shadow(title)
 
     local close = CreateFrame("Button", nil, panel, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -2, -2)
@@ -430,12 +540,18 @@ local function makePanel()
     searchBox:SetSize(330, 22)
     searchBox:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, -40)
     searchBox:SetAutoFocus(false)
-    searchBox:SetMaxLetters(60)
+    searchBox:SetMaxLetters(200)
     searchBox:SetScript("OnTextChanged", function(self)
         BGM.RefreshResults(self:GetText())
     end)
     searchBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    searchBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    -- Enter is a hardware event, so the whisper it sends is allowed.
+    searchBox:SetScript("OnEnterPressed", function(self)
+        local msg = BGM.SendQuestion(self:GetText())
+        if msg and statusText then statusText:SetText(msg) end
+        self:ClearFocus()
+    end)
+    shadow(searchBox)
 
     resultLines = {}
     for i = 1, MAX_RESULTS do
@@ -452,6 +568,9 @@ local function makePanel()
         row.note:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -25)
         row.note:SetJustifyH("LEFT")
         row.note:SetWidth(340)
+        shadow(row.head)
+        shadow(row.where)
+        shadow(row.note)
         resultLines[i] = row
     end
 
@@ -459,13 +578,47 @@ local function makePanel()
     statusText:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 14, 34)
     statusText:SetWidth(352)
     statusText:SetJustifyH("LEFT")
+    shadow(statusText)
 
     local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    hint:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 14, 10)
-    hint:SetWidth(352)
+    hint:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 36, 10)
+    hint:SetWidth(240)
     hint:SetJustifyH("LEFT")
     font(hint, 10)
     hint:SetText(BGM.PanelHint())
+    shadow(hint)
+    panel.hint = hint
+
+    -- Opacity slider, saved per account in SavedVariables.
+    local slider = CreateFrame("Slider", "BlackGrokMountainOpacity", panel)
+    slider:SetOrientation("HORIZONTAL")
+    slider:SetSize(90, 12)
+    slider:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -14, 12)
+    slider:SetMinMaxValues(0, 100)
+    slider:SetValueStep(5)
+    if slider.SetObeyStepOnDrag then slider:SetObeyStepOnDrag(true) end
+    local track = slider.CreateTexture and slider:CreateTexture(nil, "BACKGROUND")
+    if track then
+        track:SetAllPoints(slider)
+        if track.SetColorTexture then track:SetColorTexture(1, 1, 1, 0.18) end
+    end
+    if slider.SetThumbTexture then
+        slider:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
+    end
+    slider:SetScript("OnValueChanged", function(_, v)
+        if math.floor(v + 0.5) ~= BGM.Opacity() then BGM.SetOpacity(v) end
+    end)
+    opacitySlider = slider
+
+    -- Settings checkbox: the only way to hide the minimap button.
+    local box = CreateFrame("CheckButton", "BlackGrokMountainShowMinimap", panel, "UICheckButtonTemplate")
+    box:SetSize(22, 22)
+    box:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 10, 6)
+    box:SetScript("OnClick", function(self)
+        local checked = self.GetChecked and self:GetChecked()
+        BGM.SetMinimapHidden(not checked)
+    end)
+    showBox = box
 
     -- Let Escape close the panel like other Blizzard windows.
     if type(UISpecialFrames) == "table" then
@@ -499,11 +652,20 @@ end
 
 local mmButton
 
+function BGM.MinimapRadius()
+    local w = Minimap and Minimap.GetWidth and safe(Minimap.GetWidth, Minimap) or nil
+    local h = Minimap and Minimap.GetHeight and safe(Minimap.GetHeight, Minimap) or nil
+    if type(w) ~= "number" or w <= 0 then w = 140 end
+    if type(h) ~= "number" or h <= 0 then h = w end
+    return math.min(w, h) / 2 + MINIMAP_EDGE
+end
+
 local function placeButton(angle)
     if not (mmButton and Minimap) then return end
     local a = math.rad(angle or 200)
+    local r = BGM.MinimapRadius()
     mmButton:ClearAllPoints()
-    mmButton:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * MINIMAP_RADIUS, math.sin(a) * MINIMAP_RADIUS)
+    mmButton:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * r, math.sin(a) * r)
 end
 
 local function dragUpdate()
@@ -556,9 +718,8 @@ local function makeMinimapButton()
 
     mmButton:SetScript("OnClick", function(_, button)
         if button == "RightButton" then
-            db().minimapHidden = true
-            setShown(mmButton, false)
-            print(PREFIX .. "minimap button hidden. Type /bgm minimap to show it again.")
+            local bot = BGM.CycleBot()
+            print(PREFIX .. "questions now go to " .. bot.name .. ".")
         else
             BGM.TogglePanel()
         end
@@ -577,21 +738,32 @@ local function makeMinimapButton()
 
     placeButton(db().minimapAngle or 200)
     setShown(mmButton, not db().minimapHidden)
+    -- Follow minimap size changes (scale, zoom layouts) so the button stays on the edge.
+    if Minimap.HookScript then
+        safe(Minimap.HookScript, Minimap, "OnSizeChanged", function() placeButton(db().minimapAngle or 200) end)
+    end
     return mmButton
 end
 
-function BGM.ToggleMinimap(show)
+function BGM.SetMinimapHidden(hidden)
+    local b = makeMinimapButton()
+    db().minimapHidden = hidden and true or false
+    if b then
+        placeButton(db().minimapAngle or 200)
+        setShown(b, not hidden)
+    end
+    if showBox and showBox.SetChecked then showBox:SetChecked(not hidden) end
+end
+
+-- /bgm minimap always restores the button at its saved position.
+function BGM.ToggleMinimap()
     local b = makeMinimapButton()
     if not b then
         print(PREFIX .. "minimap button unavailable on this client.")
         return
     end
-    local hidden = db().minimapHidden and true or false
-    local wantShown = show
-    if wantShown == nil then wantShown = hidden end
-    db().minimapHidden = not wantShown
-    setShown(b, wantShown)
-    print(PREFIX .. "minimap button " .. (wantShown and "shown." or "hidden."))
+    BGM.SetMinimapHidden(false)
+    print(PREFIX .. "minimap button shown.")
 end
 
 -- ---------------------------------------------------------------- chat commands
@@ -613,9 +785,12 @@ end
 
 local function printHelp()
     print(PREFIX .. "commands:")
-    print("  /bgm               open or close the quest panel")
+    print("  /bgm               open or close the panel; type a question and press Enter to ask the bot")
     print("  /bgm find <text>   search bundled quest help, e.g. /bgm find Mankrik")
-    print("  /bgm minimap       show or hide the Grok minimap button")
+    print("  /bgm minimap       restore the Grok minimap button")
+    print("  /bgm bot [name] show or choose the bot: blackgrok, donald, ultron")
+    print("  /bgm opacity <0-100> set the panel background opacity")
+    print("  /bgm ask <question> send a question to the selected bot")
     print("  /bgm status        show the latest snapshot status")
     print("  /bgm snapshot      record a fresh snapshot now")
     print("  /bgm help          show this help")
@@ -633,6 +808,19 @@ local function handleCommand(msg)
         BGM.RunSearch(rest)
     elseif cmd == "minimap" then
         BGM.ToggleMinimap()
+    elseif cmd == "opacity" then
+        local v = BGM.SetOpacity(rest)
+        if v then print(PREFIX .. "panel opacity " .. v .. "%.")
+        else print(PREFIX .. "panel opacity is " .. BGM.Opacity() .. "%. Use /bgm opacity <0-100>.") end
+    elseif cmd == "bot" then
+        local want = string.lower(trim(rest))
+        for i, b in ipairs(BOTS) do
+            if b.id == want or string.lower(b.name) == want then db().bot = i end
+        end
+        print(PREFIX .. "questions go to " .. BGM.CurrentBot().name .. ". Right-click the minimap button to switch.")
+    elseif cmd == "ask" then
+        local msg = BGM.SendQuestion(rest)
+        if msg then print(PREFIX .. msg) end
     elseif cmd == "status" then
         printStatus()
     elseif cmd == "snapshot" then
@@ -683,8 +871,14 @@ frame:SetScript("OnEvent", function(_, event)
         snapshot("logout")
     elseif event == "PLAYER_LOGIN" then
         scheduleSnapshot("login")
+        if db().layout ~= 5 then
+            db().layout = 5
+            db().minimapHidden = false
+        end
+        BGM.EnableChatLog()
         makeMinimapButton()
         makePanel()
+        if showBox and showBox.SetChecked then showBox:SetChecked(not db().minimapHidden) end
         print(PREFIX .. "v" .. VERSION .. " loaded. Click the Grok minimap button or type /bgm. HUD: " .. HUD_HOTKEY .. ".")
     else
         scheduleSnapshot(event)

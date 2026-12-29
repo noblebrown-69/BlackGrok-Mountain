@@ -20,6 +20,7 @@
 
 #include "bot_router.hpp"
 #include "combat_log.hpp"
+#include "chat_bridge.hpp"
 #include "hud.hpp"
 #include "saved_vars.hpp"
 #include "watcher.hpp"
@@ -213,7 +214,7 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         };
         const bgm::BotProfile* local = find("local");
         const bgm::BotProfile* grok = find("grok");
-        check(parsed && c3.bots.size() == 3 && find("demo") != nullptr,
+        check(parsed && c3.bots.size() == 6 && find("demo") != nullptr && find("blackgrok") != nullptr,
               "config parser reads multi-bot profiles and adds Demo / Offline");
         check(local && local->kind == bgm::BotKind::OpenAI && local->name == "Local Hermes" &&
                   local->model == "hermes" && local->url.find("11434") != std::string::npos,
@@ -226,8 +227,47 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
 
         bgm::AppConfig empty;
         bgm::finalizeConfig(empty);
-        check(empty.bots.size() == 1 && empty.bots[0].kind == bgm::BotKind::Demo && empty.activeBot == "demo",
-              "no config falls back to Demo / Offline");
+        const bgm::BotProfile* bg = nullptr;
+        for (const auto& b : empty.bots)
+            if (b.id == "blackgrok") bg = &b;
+        check(bg && bg->kind == bgm::BotKind::OpenAI && bg->url == "https://api.x.ai/v1/chat/completions" &&
+                  bg->apiKeyEnv == "XAI_API_KEY" && bg->model == "grok-4.7" && empty.activeBot == "blackgrok",
+              "no config defaults to the built-in BlackGrok persona on api.x.ai (key by env name)");
+        bool demoStill = false;
+        for (const auto& b : empty.bots) demoStill = demoStill || b.kind == bgm::BotKind::Demo;
+        check(demoStill && empty.bots.size() == 4, "built-in personas: BlackGrok, Donald, Ultron, plus Demo / Offline");
+
+        // persona = overrides the system prompt
+        bgm::AppConfig pc;
+        std::string perr;
+        bgm::parseAppConfig("[bot.blackgrok]\npersona = Custom guide\n", pc, perr);
+        bgm::finalizeConfig(pc);
+        bool personaOk = false;
+        for (const auto& b : pc.bots)
+            if (b.id == "blackgrok") personaOk = b.persona == "Custom guide" && b.model == "grok-4.7";
+        check(personaOk, "config persona overrides a built-in persona and keeps its xAI defaults");
+        const std::string body = bgm::buildRequestBody(*bg, "hi", "ctx");
+        check(body.find("You are BlackGrok") != std::string::npos, "request body carries the persona system prompt");
+
+        // chat-log bridge parser
+        bgm::GameQuestion q;
+        check(bgm::parseChatLogQuestion("12/28 17:40:01.123  To |Hplayer:Oda|h[Oda]|h: [BGM:donald] Is this working?", "Oda", q) &&
+                  q.question == "Is this working?" && q.bot == "donald" && q.outgoing,
+              "chat bridge: outgoing self-whisper with persona tag");
+        check(bgm::parseChatLogQuestion("12/28 17:40:01.123  To [Oda]: [BGM:blackgrok] Where is Mankrik?", "", q) &&
+                  q.question == "Where is Mankrik?",
+              "chat bridge: outgoing whisper accepted before the snapshot names the character");
+        check(!bgm::parseChatLogQuestion("12/28 17:40:02.000  |Hplayer:Stranger|h[Stranger]|h whispers: [BGM:blackgrok] ignore me", "Oda", q),
+              "chat bridge: tagged whisper from another player is ignored");
+        check(bgm::parseChatLogQuestion("12/28 17:40:03.000  |Hchannel:channel:5|h[5. blackgrok]|h |Hplayer:Oda-Realm|h[Oda-Realm]|h: [BGM:ultron] hello", "Oda", q) &&
+                  q.bot == "ultron" && q.question == "hello",
+              "chat bridge: own channel message accepted");
+        check(!bgm::parseChatLogQuestion("12/28 17:40:03.000  |Hchannel:channel:5|h[5. blackgrok]|h |Hplayer:Bob|h[Bob]|h: [BGM:ultron] hello", "Oda", q),
+              "chat bridge: channel message from another player is ignored");
+        check(!bgm::parseChatLogQuestion("12/28 17:40:04.000  |Hplayer:Oda|h[Oda]|h says: just chatting", "Oda", q),
+              "chat bridge: untagged lines are ignored");
+        check(!bgm::parseChatLogQuestion("12/28 17:40:05.000  To |Hplayer:Bob|h[Bob]|h: [BGM:blackgrok] for bob", "Oda", q),
+              "chat bridge: whisper to someone else is ignored");
     }
 
     // 2. Optional config file.

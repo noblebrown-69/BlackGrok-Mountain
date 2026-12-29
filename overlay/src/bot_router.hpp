@@ -32,6 +32,7 @@ struct BotProfile {
     std::string apiKeyEnv;     // environment variable holding the key, never the key itself
     std::string authHeader;    // default: Authorization: Bearer <key>
     int timeoutSeconds = 60;
+    std::string persona;       // system prompt for this bot (persona = ... in config.ini)
 };
 
 struct AppConfig {
@@ -70,6 +71,9 @@ std::filesystem::path findConfigFile(const std::string& explicitPath,
 
 // Ensures a Demo / Offline profile exists and activeBot names a real profile.
 void finalizeConfig(AppConfig& cfg);
+
+// Built-in Grok personas (BlackGrok, Donald, Ultron) backed by api.x.ai.
+const std::vector<BotProfile>& builtinGrokBots();
 
 // Everything the overlay knows about the game right now (read-only).
 struct GameContext {

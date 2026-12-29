@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(blackgrok-mountain VERSION 0.4.0 LANGUAGES CXX)
+project(blackgrok-mountain VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -65,6 +65,7 @@ add_executable(blackgrok-mountain
     src/hud.cpp
     src/saved_vars.cpp
     src/combat_log.cpp
+    src/chat_bridge.cpp
     src/bot_router.cpp
     src/http_client.cpp
     src/wow_paths.cpp

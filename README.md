@@ -12,7 +12,9 @@ and look things up on Wowhead, the Armory, combat logs, and the Auction House.
 Ships as a single **Linux AppImage** and a single **portable Windows `.exe`**,
 built from the same C++20 source.
 
-> **Status: v0.4.0.** Adds an in-game Grok minimap button and quest panel to the companion addon, plus a `--watch-wow` auto-start mode with a global show/hide hotkey (**Ctrl+Shift+G**).
+> **Status: v0.5.0.** Questions typed in the in-game panel now reach a real Grok bot through the chat log, and the answer appears on the desktop HUD. The HUD talks to xAI by default (built-in personas **BlackGrok**, **Donald**, and **Ultron**, key read from `XAI_API_KEY`). Both minimap buttons sit on the edge of the minimap ring, right-click no longer hides the BlackGrok button, and the in-game panel is see-through like the chat window.
+>
+> **v0.4.0.** Adds an in-game Grok minimap button and quest panel to the companion addon, plus a `--watch-wow` auto-start mode with a global show/hide hotkey (**Ctrl+Shift+G**).
 >
 > **Milestone 2 (v0.3.0).** Adds live Wowhead Classic lookups,
 > configurable Auction House & Armory/WarcraftLogs lookups, slash commands
@@ -42,8 +44,15 @@ built from the same C++20 source.
   - `/combat` — recent combat log events, kills, and deaths
   - `/status` — character, zone, bags, money, and optional Armory/Logs links
 
-With no configuration, the picker offers **Demo / Offline**, which answers from
-your local game context, so a fresh clone can try the HUD right away.
+With no configuration, the HUD uses the built-in **BlackGrok** persona on xAI
+(`https://api.x.ai/v1/chat/completions`, model `grok-4.7`, key from the
+`XAI_API_KEY` environment variable). **Donald** and **Ultron** are built in too,
+and **Demo / Offline** stays in the picker and answers from local game context.
+If the HUD cannot see `XAI_API_KEY`, the reply says so. Put the key in your
+session environment, for example a line `XAI_API_KEY=...` in
+`~/.config/environment.d/90-xai.conf`, then log out and back in. Never put the
+key in `config.ini` or the repository. Override a persona with
+`persona = ...` inside its `[bot.<id>]` section.
 
 
 ## In-game Grok button and quest panel (v0.4.0)
@@ -52,12 +61,37 @@ The companion addon adds a small **Grok button on the minimap**:
 
 - **Left-click** opens or closes the in-game **BlackGrok panel**.
 - **Drag** moves the button around the minimap (its position is saved).
-- **Right-click** hides the button; `/bgm minimap` shows it again.
+- **Right-click** switches which bot answers (BlackGrok, Donald, Ultron). It never hides the button.
+- The button sits on the outer edge of the minimap ring, like Questie's icon, and stays there when dragged.
 - **Hover** shows a tooltip that explains the button and tells you the
   **desktop HUD hotkey: `Ctrl+Shift+G`**, which shows or hides the HUD, and how
   to start the HUD (`blackgrok-mountain --watch-wow` or login auto-start).
 
-The panel has a search box over a small bundled quest list. Type `Mankrik`
+### Asking a Grok bot from the game (v0.5.0)
+
+An addon cannot use the network or start programs, so the panel reaches the
+HUD through the game's own chat log:
+
+1. On login the addon turns on chat logging (`LoggingChat(true)`), which makes
+   the client write chat to `Logs/WoWChatLog.txt`. If logging is off, type `/chatlog`.
+2. Type a question in the panel and press **Enter**. Enter is a hardware event,
+   so the addon may send chat: it whispers `[BGM:<bot>] <question>` to your own
+   character.
+3. The panel says **Sent to <bot>, answer on your HUD**. Answers cannot be put
+   back into the game.
+4. The HUD tails `WoWChatLog.txt`, accepts a tagged line only when it came from
+   your own character (outgoing whispers, or lines whose sender is you), sends
+   the question to the chosen persona with your zone, coordinates, quest log,
+   level, and class, and shows the answer.
+
+The HUD checks the log about every 0.1 s. The client decides when it flushes
+the chat log to disk; that delay was not measured in a live session.
+
+The panel background is see-through (30% by default). Change it with the
+slider at the bottom right of the panel or `/bgm opacity <0-100>`; the value is
+saved per account. Text has a subtle shadow so it stays readable.
+
+The panel also searches a small bundled quest list. Type `Mankrik`
 (or "where's Mankrik's wife?") to see the quest, the quest giver or objective
 NPC, the zone and coordinates, and whether the quest is in your quest log.
 The same hotkey hint appears at the bottom of the panel. The panel is movable,
@@ -69,7 +103,10 @@ Slash commands:
 | --- | --- |
 | `/bgm` or `/blackgrok` | Open or close the quest panel. |
 | `/bgm find <text>` | Open the panel and search, e.g. `/bgm find Mankrik`. Any other text after `/bgm` also searches. |
-| `/bgm minimap` | Show or hide the minimap button. |
+| `/bgm minimap` | Restore the minimap button at its saved position. Hiding is only possible with the checkbox in the panel. |
+| `/bgm bot [name]` | Show or choose the bot: `blackgrok`, `donald`, `ultron`. |
+| `/bgm opacity <0-100>` | Set the panel background opacity. |
+| `/bgm ask <question>` | Send a question to the selected bot. |
 | `/bgm status` | Show the latest snapshot status (what plain `/bgm` printed before v0.4.0). |
 | `/bgm snapshot` | Record a fresh snapshot now. |
 | `/bgm help` | List commands. |
@@ -81,8 +118,9 @@ Wowhead Classic NPC page, and each entry cites its source. Add entries by
 copying an existing block. The data is original work under this repository's
 MIT license and does not include Questie or other GPL databases.
 
-The addon only uses the game's UI API. It cannot start programs or talk to the
-HUD, and it does not use pixel or screen-reading tricks to signal the overlay.
+The addon only uses the game's UI API. It cannot start programs or open network
+connections, and it does not use pixel or screen-reading tricks. Its only link
+to the HUD is the chat log the game itself writes, plus SavedVariables.
 The minimap button opens the in-game panel; the desktop HUD is shown with the
 hotkey.
 

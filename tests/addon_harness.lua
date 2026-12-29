@@ -56,6 +56,13 @@ function CreateFrame(kind, name, parent, template)
 end
 
 Minimap = setmetatable({ shown = true, scripts = {}, events = {} }, Frame)
+function Minimap:GetWidth() return 140 end
+function Minimap:GetHeight() return 140 end
+
+local sent = {}
+function SendChatMessage(msg, kind, lang, target) sent[#sent + 1] = { msg = msg, kind = kind, target = target } end
+local logging = false
+function LoggingChat(v) if v ~= nil then logging = v and true or false end return logging end
 UIParent = setmetatable({ shown = true, scripts = {}, events = {} }, Frame)
 UISpecialFrames = {}
 
@@ -148,13 +155,62 @@ check(BlackGrokMountainDB.minimapAngle and math.abs(BlackGrokMountainDB.minimapA
       "drag stores the new minimap angle (got " .. tostring(BlackGrokMountainDB.minimapAngle) .. ")")
 
 btn.scripts.OnClick(btn, "RightButton")
-check(not btn:IsShown() and BlackGrokMountainDB.minimapHidden == true, "right-click hides the minimap button")
+check(btn:IsShown() and not BlackGrokMountainDB.minimapHidden, "right-click never hides the minimap button")
+check(BGM.CurrentBot().id == "donald", "right-click cycles the bot (BlackGrok -> Donald)")
+btn.scripts.OnClick(btn, "RightButton")
+btn.scripts.OnClick(btn, "RightButton")
+check(btn:IsShown() and BGM.CurrentBot().id == "blackgrok", "right-click cycles back to BlackGrok and keeps the button shown")
+
+-- edge placement: center on the ring, width/2 + 8 = 78 for a 140 px minimap
+local pt = btn.points
+local px, py = pt and pt[4] or 0, pt and pt[5] or 0
+check(math.abs(math.sqrt(px * px + py * py) - 78) < 0.01,
+      "minimap button center sits on the minimap edge (radius " .. string.format("%.1f", math.sqrt(px * px + py * py)) .. ")")
+check(math.abs(BlackGrokMountainDB.minimapAngle - 90) < 0.01, "drag keeps the saved angle")
 
 -- ---- slash commands --------------------------------------------------------
 check(SLASH_BLACKGROKMOUNTAIN1 == "/bgm" and SLASH_BLACKGROKMOUNTAIN2 == "/blackgrok", "/bgm and /blackgrok are registered")
 local slash = SlashCmdList.BLACKGROKMOUNTAIN
+-- hide only through the settings checkbox, then /bgm minimap always restores
+local showBox = BlackGrokMountainShowMinimap
+check(showBox ~= nil, "panel has a show-minimap checkbox")
+showBox.scripts.OnClick(showBox)
+check(not btn:IsShown() and BlackGrokMountainDB.minimapHidden == true, "unchecking the settings checkbox hides the minimap button")
 slash("minimap")
-check(btn:IsShown(), "/bgm minimap shows the button again")
+check(btn:IsShown() and BlackGrokMountainDB.minimapHidden == false, "/bgm minimap restores the hidden button")
+btn:Hide()
+slash("minimap")
+check(btn:IsShown(), "/bgm minimap restores a button that is hidden even when the saved flag says shown")
+pt = btn.points
+check(pt and math.abs(math.sqrt(pt[4] ^ 2 + pt[5] ^ 2) - 78) < 0.01, "/bgm minimap puts the button back on the edge")
+
+-- chat-log bridge
+check(logging == true, "login turns on chat logging")
+local box = BlackGrokMountainSearch
+box:SetText("Is this working?")
+box.scripts.OnEnterPressed(box)
+check(#sent == 1 and sent[1].kind == "WHISPER" and sent[1].msg == "[BGM:blackgrok] Is this working?",
+      "Enter in the panel whispers a tagged question (got " .. tostring(sent[1] and sent[1].msg) .. ")")
+check(sent[1] and sent[1].target == "Tester-TestRealm", "the tagged whisper goes to the player's own character")
+local sentStatus = false
+for _, f in ipairs(frames) do
+    if (f.text or ""):find("Sent to BlackGrok, answer on your HUD", 1, true) then sentStatus = true end
+end
+check(sentStatus, "panel says 'Sent to BlackGrok, answer on your HUD'")
+btn.scripts.OnClick(btn, "RightButton")
+box:SetText("And now?")
+box.scripts.OnEnterPressed(box)
+check(sent[2] and sent[2].msg == "[BGM:donald] And now?", "the selected bot is named in the tag")
+btn.scripts.OnClick(btn, "RightButton")
+btn.scripts.OnClick(btn, "RightButton")
+
+-- opacity
+check(BGM.Opacity() == 30, "panel background defaults to 30% opacity")
+slash("opacity 45")
+check(BlackGrokMountainDB.opacity == 45, "/bgm opacity 45 is saved")
+slash("opacity 250")
+check(BlackGrokMountainDB.opacity == 100, "/bgm opacity clamps to 100")
+slash("opacity 30")
 slash("")
 check(panel:IsShown(), "/bgm opens the panel")
 slash("")
@@ -207,7 +263,7 @@ check(shownRows >= 2, "panel shows result rows for Mankrik (" .. shownRows .. ")
 local hintFound, statusFound = false, false
 for _, f in ipairs(frames) do
     local t = f.text or ""
-    if t:find("Desktop HUD: press", 1, true) and t:find("Ctrl+Shift+G", 1, true) then hintFound = true end
+    if t:find("answer shows on the desktop HUD", 1, true) and t:find("Ctrl+Shift+G", 1, true) then hintFound = true end
     if t:find("match", 1, true) and t:find("You are in The Barrens", 1, true) then statusFound = true end
 end
 check(hintFound, "panel shows the HUD hotkey hint")

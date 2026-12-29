@@ -234,6 +234,7 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             else if (key == "api_key") out.warnings.push_back(where + "api_key ignored; use api_key_env so keys never sit in a file");
             else if (key == "auth_header") section->authHeader = value;
             else if (key == "timeout") section->timeoutSeconds = std::max(1, std::atoi(value.c_str()));
+            else if (key == "persona" || key == "system" || key == "system_prompt") section->persona = value;
             else out.warnings.push_back(where + "unknown bot key '" + key + "' ignored");
             continue;
         }
@@ -295,7 +296,60 @@ std::filesystem::path findConfigFile(const std::string& explicitPath,
     return {};
 }
 
+namespace {
+
+// Built-in Grok personas, used unless config.ini defines a [bot.<id>] with the
+// same id. The key is read from XAI_API_KEY at request time, never from a file.
+BotProfile grokPersona(const std::string& id, const std::string& name, const std::string& persona) {
+    BotProfile b;
+    b.id = id;
+    b.name = name;
+    b.kind = BotKind::OpenAI;
+    b.url = "https://api.x.ai/v1/chat/completions";
+    b.model = "grok-4.7";
+    b.apiKeyEnv = "XAI_API_KEY";
+    b.timeoutSeconds = 60;
+    b.persona = persona;
+    return b;
+}
+
+}  // namespace
+
+const std::vector<BotProfile>& builtinGrokBots() {
+    static const std::vector<BotProfile> bots = {
+        grokPersona("blackgrok", "BlackGrok",
+                    "You are BlackGrok, a friendly, knowledgeable guide for World of Warcraft: Forever. "
+                    "Answer the player's question directly and briefly, using the character, zone, "
+                    "coordinates, and quest log below. Give locations with zone and coordinates when you "
+                    "know them. If you are unsure, say so. The player always acts; never claim to play for them."),
+        grokPersona("donald", "Donald",
+                    "You are Donald, a precise senior engineer helping a World of Warcraft: Forever player. "
+                    "Be lean and exact: short answers, concrete steps, no filler. Use the player's context below."),
+        grokPersona("ultron", "Ultron",
+                    "You are Ultron, a research-minded strategist advising a World of Warcraft: Forever player. "
+                    "Explain the reasoning briefly, compare options, and recommend the best one. "
+                    "Use the player's context below."),
+    };
+    return bots;
+}
+
 void finalizeConfig(AppConfig& cfg) {
+    for (const auto& b : builtinGrokBots()) {
+        const bool have = std::any_of(cfg.bots.begin(), cfg.bots.end(),
+                                      [&](const BotProfile& x) { return x.id == b.id; });
+        if (!have) {
+            cfg.bots.push_back(b);
+            continue;
+        }
+        // A [bot.<id>] section that only changes the persona keeps the xAI defaults.
+        for (auto& x : cfg.bots) {
+            if (x.id != b.id) continue;
+            if (x.url.empty()) x.url = b.url;
+            if (x.model.empty()) x.model = b.model;
+            if (x.apiKeyEnv.empty()) x.apiKeyEnv = b.apiKeyEnv;
+            if (x.persona.empty()) x.persona = b.persona;
+        }
+    }
     const bool haveDemo = std::any_of(cfg.bots.begin(), cfg.bots.end(),
                                       [](const BotProfile& b) { return b.kind == BotKind::Demo; });
     if (!haveDemo) {
@@ -311,8 +365,13 @@ void finalizeConfig(AppConfig& cfg) {
         });
     };
     if (cfg.activeBot.empty() || byId(cfg.activeBot) == cfg.bots.end()) {
+        // Default to the built-in BlackGrok persona so the HUD talks to Grok
+        // out of the box; Demo / Offline stays in the picker.
         auto live = std::find_if(cfg.bots.begin(), cfg.bots.end(),
-                                 [](const BotProfile& b) { return b.kind != BotKind::Demo; });
+                                 [](const BotProfile& b) { return b.id == "blackgrok"; });
+        if (live == cfg.bots.end())
+            live = std::find_if(cfg.bots.begin(), cfg.bots.end(),
+                                [](const BotProfile& b) { return b.kind != BotKind::Demo; });
         cfg.activeBot = (cfg.activeBot.empty() && live != cfg.bots.end()) ? live->id
                         : std::find_if(cfg.bots.begin(), cfg.bots.end(),
                                        [](const BotProfile& b) { return b.kind == BotKind::Demo; })->id;
@@ -470,13 +529,13 @@ std::string buildRequestBody(const BotProfile& bot, const std::string& question,
         o += "\"bot\":\"" + jsonEscape(bot.name) + "\",";
         o += "\"question\":\"" + jsonEscape(question) + "\",";
         o += "\"context\":\"" + jsonEscape(contextBlock) + "\",";
-        o += "\"text\":\"" + jsonEscape(std::string(kSystemPrompt) + "\n\n" + contextBlock + "\nQuestion: " + question) + "\"}";
+        o += "\"text\":\"" + jsonEscape((bot.persona.empty() ? std::string(kSystemPrompt) : bot.persona) + "\n\n" + contextBlock + "\nQuestion: " + question) + "\"}";
         return o;
     }
     o += "{";
     if (!bot.model.empty()) o += "\"model\":\"" + jsonEscape(bot.model) + "\",";
     o += "\"messages\":[";
-    o += "{\"role\":\"system\",\"content\":\"" + jsonEscape(std::string(kSystemPrompt) + "\n\n" + contextBlock) + "\"},";
+    o += "{\"role\":\"system\",\"content\":\"" + jsonEscape((bot.persona.empty() ? std::string(kSystemPrompt) : bot.persona) + "\n\n" + contextBlock) + "\"},";
     o += "{\"role\":\"user\",\"content\":\"" + jsonEscape(question) + "\"}";
     o += "],\"stream\":false}";
     return o;
@@ -641,6 +700,11 @@ void BotWorker::run() {
             req.timeoutSeconds = job.bot.timeoutSeconds;
             req.headers.push_back({"Content-Type", "application/json"});
             req.headers.push_back({"Accept", "application/json"});
+            if (!job.bot.apiKeyEnv.empty() && job.bot.apiKeyEnv == "XAI_API_KEY" &&
+                envOrEmpty("XAI_API_KEY").empty()) {
+                reply.text = job.bot.name + " needs the XAI_API_KEY environment variable, which this HUD cannot see. "
+                             "Add it to your session environment and restart the HUD.";
+            } else {
             if (!job.bot.apiKeyEnv.empty()) {
                 const std::string key = envOrEmpty(job.bot.apiKeyEnv.c_str());
                 if (!key.empty()) {
@@ -660,6 +724,7 @@ void BotWorker::run() {
                 reply.text = extractAnswer(res.body);
                 reply.ok = !reply.text.empty();
                 if (!reply.ok) reply.text = job.bot.name + " sent an empty or unrecognized reply.";
+            }
             }
         }
 

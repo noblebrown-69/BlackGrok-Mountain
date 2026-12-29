@@ -98,40 +98,34 @@ The windows use per-pixel alpha. The opacity slider (20-100%) changes only backg
 With docked mode on (the default), replies appear directly over the in-game
 `/bgm` panel's results area in close to real time — **no `/reload` needed**:
 
-- Each outbound question embeds the panel's resolution-independent normalized
-  results rectangle (`@x,y,w,h`) inside the `[BGM:<bot>#<6hex>@x,y,w,h]` tag.
-  Moving or resizing the panel updates the rect on the next send (no chat spam).
+- Each outbound question carries the panel's resolution-independent normalized
+  results rectangle (`@x,y,w,h`) in the pixel-strip frame. Opening, moving, or
+  resizing the panel paints the rectangle again, so the box stays aligned.
 - The HUD locates the WoW client window (X11 / Wine on Linux, Win32 on Windows)
   and draws a borderless, always-on-top, **click-through** (`XFixes` empty input
   shape / `WS_EX_TRANSPARENT`), WoW-chat-styled answer box aligned over the
   panel's results area.
 - The docked box automatically hides whenever WoW loses focus, is minimized, or
-  the `/bgm` panel closes (`[BGM:panel=close]`).
+  the `/bgm` panel closes (a panel-close frame on the strip).
 - Fine-tune alignment with `/bgm dock nudge <x> <y>` (or `dock_offset_x` /
   `dock_offset_y` in `config.ini`), and toggle with `/bgm dock on|off` (or
-  `dock_enabled = true|false`). The **Get answer** (`ReloadUI()`) button stays
-  available as a backup.
+  `dock_enabled = true|false`).
 
-### Asking from inside the game (v0.7.0)
+### Asking from inside the game (pixel bridge, v0.9.0)
 
-You can ask your bot directly from the in-game `/bgm` panel without leaving WoW:
+You can ask your bot directly from the in-game `/bgm` panel without leaving WoW.
+Nothing goes through chat, and nothing needs a reload:
 
 1. **Outbound (game -> HUD):** Pressing Enter in the panel (or `/bgm ask <question>`)
-   joins a private per-character custom chat channel (`bgm<8hex>`, passworded and
-   hidden from your chat tabs), posts `[BGM:<bot>#<6hex>] <question>`, and toggles
-   `LoggingChat(false)` / `LoggingChat(true)` to flush `Logs/WoWChatLog.txt` to
-   disk. The HUD filters for your own character's lines in that channel, dedupes
-   by tag, and forwards the question to the selected bot.
-2. **Inbound (HUD -> game):** When the bot replies, the HUD shows the answer
-   immediately on the overlay and atomically writes the last 20 answers to
-   `Interface/AddOns/BlackGrokMountain/Answers.lua` (the same pattern WeakAuras
-   Companion uses; `--install-addon --force` preserves existing answers).
-3. **Reload cost:** WoW only reads addon Lua files at login or `/reload`, so
-   pulling each answer into the in-game panel costs **one `/reload`** (a few
-   seconds of loading screen). Once a question is pending, a **Get answer**
-   button appears in the panel footer; clicking it calls `ReloadUI()` and reopens
-   the panel with new answers marked `[NEW]`. If you want answers instantly with
-   no reload, press `Ctrl+Shift+G` and ask on the HUD directly.
+   makes the addon paint a strip of solid colour cells along the top edge of the
+   screen, as described under Pixel bridge above. The question, the selected bot,
+   and the panel's results rectangle are encoded in those cells.
+2. **Reading (HUD):** The HUD finds the WoW client window and passively reads that
+   band of pixels from the screen, then decodes and checks the frame. It never
+   sends input to the game and never reloads the UI.
+3. **Answer:** The HUD forwards the question to the selected bot and draws the
+   reply in the docked click-through box over the panel's results area, and in
+   the HUD itself.
 
 The panel is resizable from the grip in its bottom-right corner, between
 320x250 and 800x760. Its size and position are saved per account. The footer
@@ -172,7 +166,7 @@ the copy shipped beside the executable or in the repository. The data is origina
 MIT license and does not include Questie or other GPL databases.
 
 The addon only uses the game's UI API. It cannot start programs or open network
-connections, and it does not use pixel or screen-reading tricks. It uses only sanctioned UI APIs: SavedVariables snapshots, a private chat channel logged to `Logs/WoWChatLog.txt`, and `Answers.lua` loaded on `/reload`.
+connections, and it paints its questions as a pixel strip that the HUD reads from the screen. It uses only sanctioned UI APIs and writes only its own SavedVariables; it never sends input to the game.
 The minimap button opens the in-game panel; the desktop HUD is shown with the
 hotkey.
 

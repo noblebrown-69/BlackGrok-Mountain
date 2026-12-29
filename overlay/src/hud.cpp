@@ -380,8 +380,9 @@ const BotProfile& botForGameQuestion(App& app, const std::string& id) {
     return app.bot();
 }
 
-// Chat-log bridge: questions typed in the in-game panel arrive as tagged
-// whispers in Logs/WoWChatLog.txt. Route each to the chosen persona.
+// Chat-log bridge: tagged questions that reach Logs/WoWChatLog.txt (for
+// example from a custom channel) are routed to the chosen persona. The HUD
+// input box, focused by the show/hide hotkey, is the primary way to ask.
 void pollGameChat(App& app) {
     if (!app.chatLog) return;
     const std::vector<std::string> lines = app.chatLog->poll();
@@ -980,6 +981,51 @@ void drawResizeGrip(App& app) {
     }
 }
 
+
+#if defined(__linux__)
+#include <SDL_syswm.h>
+#include <dlfcn.h>
+#endif
+
+// Ask the X11 window manager to activate the HUD, so typing goes to its input
+// box right after the hotkey. SDL_RaiseWindow alone may not take focus from a
+// fullscreen game. Uses libX11 via dlopen; does nothing elsewhere.
+void activateX11Window(SDL_Window* win) {
+#if defined(__linux__)
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(win, &info) || info.subsystem != SDL_SYSWM_X11) return;
+    struct ClientMsg {
+        int type; unsigned long serial; int send_event; void* display;
+        unsigned long window; unsigned long message_type; int format; long data[5];
+    };
+    union Event { int type; ClientMsg xclient; long pad[24]; };
+    void* lib = dlopen("libX11.so.6", RTLD_LAZY);
+    if (!lib) return;
+    auto root_fn = reinterpret_cast<unsigned long (*)(void*)>(dlsym(lib, "XDefaultRootWindow"));
+    auto atom_fn = reinterpret_cast<unsigned long (*)(void*, const char*, int)>(dlsym(lib, "XInternAtom"));
+    auto send_fn = reinterpret_cast<int (*)(void*, unsigned long, int, long, Event*)>(dlsym(lib, "XSendEvent"));
+    auto flush_fn = reinterpret_cast<int (*)(void*)>(dlsym(lib, "XFlush"));
+    if (root_fn && atom_fn && send_fn && flush_fn) {
+        void* dpy = info.info.x11.display;
+        const unsigned long root = root_fn(dpy);
+        Event ev{};
+        ev.xclient.type = 33;  // ClientMessage
+        ev.xclient.display = dpy;
+        ev.xclient.window = info.info.x11.window;
+        ev.xclient.message_type = atom_fn(dpy, "_NET_ACTIVE_WINDOW", 0);
+        ev.xclient.format = 32;
+        ev.xclient.data[0] = 1;  // source: application
+        ev.xclient.data[1] = 0;  // CurrentTime
+        send_fn(dpy, root, 0, (1L << 20) | (1L << 19), &ev);
+        flush_fn(dpy);
+    }
+    dlclose(lib);
+#else
+    (void)win;
+#endif
+}
+
 void drawFrame(App& app, ImFont* bold, double nowSeconds) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
@@ -1196,6 +1242,13 @@ int runHud(const HudOptions& opts) {
         if (show) {
             SDL_ShowWindow(app.window);
             SDL_RaiseWindow(app.window);
+            activateX11Window(app.window);
+            // Ready to type: expand if collapsed and put the caret in the input.
+            if (app.collapsed) {
+                app.collapsed = false;
+                SDL_SetWindowSize(app.window, app.expandedW, app.expandedH);
+            }
+            app.focusInput = true;
         } else {
             SDL_HideWindow(app.window);
         }

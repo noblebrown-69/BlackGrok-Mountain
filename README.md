@@ -17,7 +17,7 @@ A sister Hermes addon is planned.
 Ships as a single **Linux AppImage** and a single **portable Windows `.exe`**,
 built from the same C++20 source.
 
-> **Status: v0.6.1.** Questions typed in the in-game panel reach your Grok Bot assistants through the chat log and Discord, and the answer appears on the desktop HUD. Each question attaches matching bundled quest and NPC locations along with Wowhead lookups. Both minimap buttons sit on the edge of the minimap ring, right-click switches bots, and the in-game panel is see-through like the chat window.
+> **Status: v0.6.2.** Ask your Grok Bot assistants from the desktop HUD: **Ctrl+Shift+G** shows it with the cursor already in its input box, so press the hotkey, type, and press Enter. The question goes to the chosen bot through Discord, and the answer appears on the HUD. The in-game panel searches the bundled quest list, is resizable, and has a tidy footer. Each question attaches matching bundled quest and NPC locations along with Wowhead lookups. Both minimap buttons sit on the edge of the minimap ring, right-click switches bots, and the in-game panel is see-through like the chat window.
 >
 > **v0.4.0.** Adds an in-game Grok minimap button and quest panel to the companion addon, plus a `--watch-wow` auto-start mode with a global show/hide hotkey (**Ctrl+Shift+G**).
 >
@@ -72,25 +72,33 @@ The companion addon adds a small **Grok button on the minimap**:
   **desktop HUD hotkey: `Ctrl+Shift+G`**, which shows or hides the HUD, and how
   to start the HUD (`blackgrok-mountain --watch-wow` or login auto-start).
 
-### Asking a Grok bot from the game (v0.5.0)
+### Asking a Grok bot (v0.6.2)
 
-An addon cannot use the network or start programs, so the panel reaches the
-HUD through the game's own chat log:
+Press **Ctrl+Shift+G**. The HUD appears with keyboard focus in its input box.
+Type the question and press **Enter**. The HUD sends it to the chosen bot
+through Discord with your zone, coordinates, quest log, level, and class, and
+shows the answer. The HUD has to be running (see auto-start below).
 
-1. On login the addon turns on chat logging (`LoggingChat(true)`), which makes
-   the client write chat to `Logs/WoWChatLog.txt`. If logging is off, type `/chatlog`.
-2. Type a question in the panel and press **Enter**. Enter is a hardware event,
-   so the addon may send chat: it whispers `[BGM:<bot>] <question>` to your own
-   character.
-3. The panel says **Sent to <bot>, answer on your HUD**. Answers cannot be put
-   back into the game.
-4. The HUD tails `WoWChatLog.txt`, accepts a tagged line only when it came from
-   your own character (outgoing whispers, or lines whose sender is you), sends
-   the question to the chosen persona with your zone, coordinates, quest log,
-   level, and class, and shows the answer.
+The in-game panel is for bundled quest lookups. Type a quest, NPC, or place,
+for example Mankrik, to see locations from the addon's own data.
 
-The HUD checks the log about every 0.1 s. The client decides when it flushes
-the chat log to disk; that delay was not measured in a live session.
+Earlier versions whispered a tagged question to your own character so the HUD
+could read it from the chat log. A live test on WoW Forever found two problems
+with that route:
+
+- The server rejected the whisper to yourself ("No player named ... is
+  currently playing."), so no tagged line was written.
+- The client wrote the chat log to disk in bursts several minutes apart
+  (unchanged for about 3 minutes, then again for about 6 minutes).
+
+So v0.6.2 no longer sends chat from the panel. Pressing Enter there shows how
+to ask on the HUD and never claims the question was sent. The HUD still reads
+tagged lines from the chat log if any arrive, for example from a custom channel.
+
+The panel is resizable from the grip in its bottom-right corner, between
+320x250 and 800x760. Its size and position are saved per account. The footer
+stacks the status line, the hint, and a bottom row with the minimap checkbox,
+the opacity slider, and the resize grip, and reflows when the panel is resized.
 
 The panel background is see-through (30% by default). Change it with the
 slider at the bottom right of the panel or `/bgm opacity <0-100>`; the value is
@@ -127,7 +135,7 @@ MIT license and does not include Questie or other GPL databases.
 
 The addon only uses the game's UI API. It cannot start programs or open network
 connections, and it does not use pixel or screen-reading tricks. Its only link
-to the HUD is the chat log the game itself writes, plus SavedVariables.
+to the HUD is the SavedVariables snapshot the game writes on logout or /reload.
 The minimap button opens the in-game panel; the desktop HUD is shown with the
 hotkey.
 

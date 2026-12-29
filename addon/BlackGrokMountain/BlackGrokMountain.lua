@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.6.1"
+local VERSION = "0.6.2"
 local PREFIX = "|cffd8a657BlackGrok Mountain|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -14,7 +14,7 @@ local HUD_START = "blackgrok-mountain --watch-wow"
 
 local MAX_BAGS = 5          -- backpack (0) plus four equipped bags
 local EQUIP_SLOTS = 19      -- head through tabard
-local MAX_RESULTS = 6
+local MAX_RESULTS = 12   -- rows created; layout shows as many as fit
 -- LibDBIcon-style placement: the button center sits on the minimap ring
 -- (half the minimap size plus a few pixels), like Questie's icon.
 local MINIMAP_EDGE = 8
@@ -342,17 +342,20 @@ function BGM.TooltipLines()
 end
 
 function BGM.PanelHint()
-    return "Enter sends your question to |cffffffff" .. BGM.CurrentBot().name .. "|r; the answer shows on the desktop HUD (" ..
-        HUD_HOTKEY .. "). Right-click the minimap button to switch bots."
+    return "Ask |cffffffff" .. BGM.CurrentBot().name .. "|r on the HUD: press |cffffffff" .. HUD_HOTKEY ..
+        "|r, type, Enter. Right-click the minimap button to switch bots."
 end
 
 -- ---------------------------------------------------------------- chat-log bridge
 
 local statusText
 
--- The addon cannot use the network. On Enter it whispers a tagged line to the
--- player's own character; with chat logging on, the client writes it to
--- Logs/WoWChatLog.txt, which the desktop HUD tails and sends to the bot.
+-- The addon cannot use the network. v0.5 sent a tagged self-whisper so the
+-- desktop HUD could read it from Logs/WoWChatLog.txt. On WoW Forever that
+-- whisper is rejected ("No player named ... is currently playing"), and the
+-- client writes the chat log in bursts minutes apart, so the panel no longer
+-- sends chat. It keeps the bundled quest search and points to the HUD hotkey,
+-- which opens the HUD with the keyboard in its input box.
 function BGM.BotIndex()
     local i = tonumber(db().bot) or 1
     local saved = db().botId
@@ -411,7 +414,12 @@ function BGM.CycleBot()
     rememberBot(BGM.BotIndex() % #BOTS + 1)
     local bot = BGM.CurrentBot()
     if statusText then
-        statusText:SetText("Asking |cffd8a657" .. bot.name .. "|r. Press Enter to send; the answer shows on the HUD.")
+        statusText:SetText("Questions go to |cffd8a657" .. bot.name .. "|r. Press |cffffffff" .. HUD_HOTKEY .. "|r to ask on the HUD.")
+    end
+    -- "panel" is declared further down, so look the frame up by name here.
+    local p = _G.BlackGrokMountainPanel
+    if p and p.hint then
+        p.hint:SetText(BGM.PanelHint())
     end
     return bot
 end
@@ -422,35 +430,17 @@ function BGM.EnableChatLog()
     return safe(LoggingChat) and true or false
 end
 
-local function bridgeTarget()
-    local name = safe(UnitName, "player")
-    local realm = safe(GetRealmName)
-    if name and realm and realm ~= "" then
-        return name .. "-" .. (realm:gsub("%s+", ""))
-    end
-    return name
+-- Status shown when Enter is pressed in the panel. Never says "Sent": the
+-- panel cannot deliver a question to the HUD.
+function BGM.AskStatus()
+    return "To ask |cffd8a657" .. BGM.CurrentBot().name .. "|r, press |cffffffff" .. HUD_HOTKEY ..
+        "|r, type your question on the HUD, and press Enter. This panel searches bundled quests."
 end
 
--- Sends the question through the chat log. Returns the status line to show.
+-- Kept for /bgm ask and the Enter key. Sends no chat; returns the status line.
 function BGM.SendQuestion(text)
-    text = trim(text)
-    if text == "" then return nil end
-    text = text:gsub("|", "")
-    local bot = BGM.CurrentBot()
-    local logging = BGM.EnableChatLog()
-    local target = bridgeTarget()
-    if type(SendChatMessage) ~= "function" or not target then
-        return "Could not send: chat is unavailable on this client."
-    end
-    local ok = pcall(SendChatMessage, "[BGM:" .. bot.id .. "] " .. text, "WHISPER", nil, target)
-    if not ok then
-        return "Could not send the question. Try again."
-    end
-    local msg = "Sent to " .. bot.name .. ", answer on your HUD (" .. HUD_HOTKEY .. ")."
-    if not logging then
-        msg = msg .. " Chat logging is off: type /chatlog once."
-    end
-    return msg
+    if trim(text) == "" then return nil end
+    return BGM.AskStatus()
 end
 
 -- ---------------------------------------------------------------- panel
@@ -496,6 +486,7 @@ function BGM.RefreshResults(query)
     local results, total = BGM.Search(query)
     for i, row in ipairs(resultLines) do
         local e = results[i]
+        row.hasResult = e ~= nil
         if e then
             local head, where, note = BGM.FormatResult(e)
             row.head:SetText(head)
@@ -512,7 +503,7 @@ function BGM.RefreshResults(query)
         local n = type(BlackGrokMountainQuestData) == "table" and #BlackGrokMountainQuestData or 0
         msg = string.format("Type a quest, NPC, or place, e.g. Mankrik. %d bundled entries.", n)
     elseif total == 0 then
-        msg = "Press |cffffffffEnter|r to ask |cffd8a657" .. BGM.CurrentBot().name .. "|r: answer on your HUD."
+        msg = "No bundled match. Press |cffffffff" .. HUD_HOTKEY .. "|r to ask |cffd8a657" .. BGM.CurrentBot().name .. "|r on the HUD."
     else
         msg = string.format("%d match%s for \"%s\"%s", total, total == 1 and "" or "es", q,
             total > #results and string.format(" (showing %d)", #results) or "")
@@ -520,6 +511,7 @@ function BGM.RefreshResults(query)
     if statusText then
         statusText:SetText(msg .. "   |cff9c8d7a" .. BGM.PlayerLocation() .. "|r")
     end
+    BGM.LayoutPanel()
     return results, total
 end
 
@@ -557,18 +549,144 @@ local function shadow(fs)
     end
 end
 
+-- Panel size limits and footer geometry (pure functions, tested offline).
+local PANEL_MIN_W, PANEL_MIN_H = 320, 250
+local PANEL_MAX_W, PANEL_MAX_H = 800, 760
+local PANEL_W, PANEL_H = 380, 330
+local ROW_H = 40
+local RESULTS_TOP = 70
+local CONTROLS_H = 28     -- bottom row: checkbox, opacity slider, resize grip
+local FOOTER_GAP = 4
+
+function BGM.ClampPanelSize(w, h)
+    w, h = tonumber(w) or PANEL_W, tonumber(h) or PANEL_H
+    if w ~= w then w = PANEL_W end
+    if h ~= h then h = PANEL_H end
+    w = math.max(PANEL_MIN_W, math.min(PANEL_MAX_W, w))
+    h = math.max(PANEL_MIN_H, math.min(PANEL_MAX_H, h))
+    return math.floor(w + 0.5), math.floor(h + 0.5)
+end
+
+-- Rectangles in panel coordinates, origin bottom-left, y growing upward.
+-- statusH and hintH are the rendered (wrapped) heights of those strings.
+function BGM.FooterLayout(w, h, statusH, hintH)
+    w, h = BGM.ClampPanelSize(w, h)
+    statusH = math.max(10, tonumber(statusH) or 12)
+    hintH = math.max(10, tonumber(hintH) or 12)
+    local textW = w - 28
+    local L = { width = w, height = h }
+    L.grip = { x = w - 17, y = 1, w = 16, h = 16 }
+    L.slider = { x = w - 20 - 90, y = 8, w = 90, h = 12 }
+    L.check = { x = 8, y = 4, w = 22, h = 22 }
+    L.label = { x = 32, y = 7, w = math.max(20, L.slider.x - 6 - 32), h = 14 }
+    L.hint = { x = 14, y = CONTROLS_H + 2, w = textW, h = hintH }
+    L.status = { x = 14, y = L.hint.y + hintH + FOOTER_GAP, w = textW, h = statusH }
+    L.footerTop = L.status.y + statusH + 6          -- top edge of the footer block
+    local avail = h - RESULTS_TOP - L.footerTop
+    L.rows = math.max(0, math.min(MAX_RESULTS, math.floor(avail / ROW_H)))
+    L.rowW = w - 28
+    return L
+end
+
+local function stringHeight(fs, fallback)
+    if fs and fs.GetStringHeight then
+        local v = safe(fs.GetStringHeight, fs)
+        if type(v) == "number" and v > 0 then return v end
+    end
+    return fallback
+end
+
+local function placeTop(fs, x, topFromBottom, panelH, width)
+    if not fs then return end
+    fs:ClearAllPoints()
+    fs:SetPoint("TOPLEFT", panel, "TOPLEFT", x, topFromBottom - panelH)
+    if width and fs.SetWidth then fs:SetWidth(width) end
+end
+
+function BGM.LayoutPanel()
+    if not panel then return nil end
+    local w = panel.GetWidth and panel:GetWidth() or PANEL_W
+    local h = panel.GetHeight and panel:GetHeight() or PANEL_H
+    if type(w) ~= "number" then w = PANEL_W end
+    if type(h) ~= "number" then h = PANEL_H end
+    -- Measure wrapped heights at the current text width.
+    local textW = BGM.ClampPanelSize(w, h) - 28
+    if panel.hint and panel.hint.SetWidth then panel.hint:SetWidth(textW) end
+    if statusText and statusText.SetWidth then statusText:SetWidth(textW) end
+    local L = BGM.FooterLayout(w, h, stringHeight(statusText, 12), stringHeight(panel.hint, 22))
+    placeTop(statusText, L.status.x, L.status.y + L.status.h, h, L.status.w)
+    placeTop(panel.hint, L.hint.x, L.hint.y + L.hint.h, h, L.hint.w)
+    if showBox then
+        showBox:ClearAllPoints()
+        showBox:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", L.check.x, L.check.y)
+    end
+    if panel.boxLabel then
+        placeTop(panel.boxLabel, L.label.x, L.label.y + L.label.h, h, L.label.w)
+    end
+    if opacitySlider then
+        opacitySlider:ClearAllPoints()
+        opacitySlider:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", L.slider.x, L.slider.y)
+    end
+    if resultLines then
+        for i, row in ipairs(resultLines) do
+            row:SetSize(L.rowW, ROW_H)
+            if row.note and row.note.SetWidth then row.note:SetWidth(L.rowW - 10) end
+            if row.head and row.head.SetWidth then row.head:SetWidth(L.rowW) end
+            if row.where and row.where.SetWidth then row.where:SetWidth(L.rowW - 8) end
+            setShown(row, row.hasResult and i <= L.rows)
+        end
+    end
+    panel.layout = L
+    return L
+end
+
+function BGM.SavePanelLayout()
+    if not panel then return end
+    local w = panel.GetWidth and panel:GetWidth()
+    local h = panel.GetHeight and panel:GetHeight()
+    if type(w) == "number" and type(h) == "number" then
+        db().panelW, db().panelH = BGM.ClampPanelSize(w, h)
+    end
+    local left = panel.GetLeft and safe(panel.GetLeft, panel)
+    local top = panel.GetTop and safe(panel.GetTop, panel)
+    local scale = panel.GetEffectiveScale and safe(panel.GetEffectiveScale, panel) or 1
+    local uiScale = UIParent and UIParent.GetEffectiveScale and safe(UIParent.GetEffectiveScale, UIParent) or 1
+    if type(left) == "number" and type(top) == "number" and type(scale) == "number" and type(uiScale) == "number" and uiScale > 0 then
+        db().panelLeft = left * scale / uiScale
+        db().panelTop = top * scale / uiScale
+    end
+end
+
 local function makePanel()
     if panel or type(CreateFrame) ~= "function" then return panel end
     panel = CreateFrame("Frame", "BlackGrokMountainPanel", UIParent)
-    panel:SetSize(380, 330)
-    panel:SetPoint("CENTER", UIParent, "CENTER", 0, 80)
+    local w, h = BGM.ClampPanelSize(db().panelW, db().panelH)
+    panel:SetSize(w, h)
+    if type(db().panelLeft) == "number" and type(db().panelTop) == "number" then
+        panel:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", db().panelLeft, db().panelTop)
+    else
+        panel:SetPoint("CENTER", UIParent, "CENTER", 0, 80)
+    end
     panel:SetFrameStrata("DIALOG")
     panel:SetClampedToScreen(true)
     panel:SetMovable(true)
     panel:EnableMouse(true)
     panel:RegisterForDrag("LeftButton")
-    panel:SetScript("OnDragStart", function(self) self:StartMoving() end)
-    panel:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+    if panel.SetResizable then panel:SetResizable(true) end
+    if panel.SetResizeBounds then
+        safe(panel.SetResizeBounds, panel, PANEL_MIN_W, PANEL_MIN_H, PANEL_MAX_W, PANEL_MAX_H)
+    else
+        if panel.SetMinResize then safe(panel.SetMinResize, panel, PANEL_MIN_W, PANEL_MIN_H) end
+        if panel.SetMaxResize then safe(panel.SetMaxResize, panel, PANEL_MAX_W, PANEL_MAX_H) end
+    end
+    panel:SetScript("OnDragStart", function(self)
+        if self.StartMoving then self:StartMoving() end
+    end)
+    panel:SetScript("OnDragStop", function(self)
+        if self.StopMovingOrSizing then self:StopMovingOrSizing() end
+        BGM.SavePanelLayout()
+    end)
+    panel:SetScript("OnSizeChanged", function() BGM.LayoutPanel() end)
     panelBg = paint(panel, 0.02, 0.02, 0.02, BGM.Opacity() / 100)
     -- No heavy border: a faint one-pixel edge only, so the game shows through.
     if panel.SetBackdrop then
@@ -587,25 +705,27 @@ local function makePanel()
     searchBox = CreateFrame("EditBox", "BlackGrokMountainSearch", panel, "InputBoxTemplate")
     searchBox:SetSize(330, 22)
     searchBox:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, -40)
+    searchBox:SetPoint("RIGHT", panel, "RIGHT", -20, 0)
     searchBox:SetAutoFocus(false)
     searchBox:SetMaxLetters(200)
     searchBox:SetScript("OnTextChanged", function(self)
         BGM.RefreshResults(self:GetText())
     end)
     searchBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    -- Enter is a hardware event, so the whisper it sends is allowed.
+    -- Enter does not send chat (see BGM.SendQuestion); it explains how to ask.
     searchBox:SetScript("OnEnterPressed", function(self)
         local msg = BGM.SendQuestion(self:GetText())
         if msg and statusText then statusText:SetText(msg) end
         self:ClearFocus()
+        BGM.LayoutPanel()
     end)
     shadow(searchBox)
 
     resultLines = {}
     for i = 1, MAX_RESULTS do
         local row = CreateFrame("Frame", nil, panel)
-        row:SetSize(350, 40)
-        row:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -70 - (i - 1) * 40)
+        row:SetSize(350, ROW_H)
+        row:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -RESULTS_TOP - (i - 1) * ROW_H)
         row.head = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         row.head:SetPoint("TOPLEFT", row, "TOPLEFT", 0, 0)
         row.head:SetJustifyH("LEFT")
@@ -619,19 +739,21 @@ local function makePanel()
         shadow(row.head)
         shadow(row.where)
         shadow(row.note)
+        row.hasResult = false
         resultLines[i] = row
     end
 
+    -- Footer, bottom to top: controls row (checkbox, slider, grip), hint, status.
+    -- Every footer string is anchored by its TOP so wrapped lines grow downward
+    -- into space reserved by BGM.LayoutPanel, never into the line above.
     statusText = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    statusText:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 14, 34)
-    statusText:SetWidth(352)
     statusText:SetJustifyH("LEFT")
+    if statusText.SetWordWrap then statusText:SetWordWrap(true) end
     shadow(statusText)
 
     local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    hint:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 36, 10)
-    hint:SetWidth(240)
     hint:SetJustifyH("LEFT")
+    if hint.SetWordWrap then hint:SetWordWrap(true) end
     font(hint, 10)
     hint:SetText(BGM.PanelHint())
     shadow(hint)
@@ -641,7 +763,6 @@ local function makePanel()
     local slider = CreateFrame("Slider", "BlackGrokMountainOpacity", panel)
     slider:SetOrientation("HORIZONTAL")
     slider:SetSize(90, 12)
-    slider:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -14, 12)
     slider:SetMinMaxValues(0, 100)
     slider:SetValueStep(5)
     if slider.SetObeyStepOnDrag then slider:SetObeyStepOnDrag(true) end
@@ -661,18 +782,57 @@ local function makePanel()
     -- Settings checkbox: the only way to hide the minimap button.
     local box = CreateFrame("CheckButton", "BlackGrokMountainShowMinimap", panel, "UICheckButtonTemplate")
     box:SetSize(22, 22)
-    box:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 10, 6)
     box:SetScript("OnClick", function(self)
         local checked = self.GetChecked and self:GetChecked()
         BGM.SetMinimapHidden(not checked)
     end)
     showBox = box
+    local boxLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    boxLabel:SetJustifyH("LEFT")
+    font(boxLabel, 10)
+    boxLabel:SetText("Minimap button")
+    shadow(boxLabel)
+    panel.boxLabel = boxLabel
+
+    -- Resize grip, bottom-right corner.
+    local grip = CreateFrame("Button", "BlackGrokMountainResizeGrip", panel)
+    grip:SetSize(16, 16)
+    grip:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -1, 1)
+    grip:SetFrameLevel((panel.GetFrameLevel and panel:GetFrameLevel() or 1) + 5)
+    for i = 0, 2 do
+        local line = grip.CreateTexture and grip:CreateTexture(nil, "OVERLAY")
+        if line then
+            line:SetSize(12 - i * 4, 1)
+            line:SetPoint("BOTTOMRIGHT", grip, "BOTTOMRIGHT", -3 - i * 0, -3)
+            if line.SetColorTexture then line:SetColorTexture(0.85, 0.65, 0.34, 0.7) end
+            if line.SetRotation then line:SetRotation(math.rad(45)) end
+        end
+    end
+    grip:SetScript("OnMouseDown", function()
+        -- Anchor by the top-left so sizing from the bottom-right keeps it fixed.
+        local left = panel.GetLeft and safe(panel.GetLeft, panel)
+        local top = panel.GetTop and safe(panel.GetTop, panel)
+        if left and top then
+            panel:ClearAllPoints()
+            panel:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+        end
+        if panel.StartSizing then panel:StartSizing("BOTTOMRIGHT") end
+    end)
+    grip:SetScript("OnMouseUp", function()
+        if panel.StopMovingOrSizing then panel:StopMovingOrSizing() end
+        local cw, ch = BGM.ClampPanelSize(panel.GetWidth and panel:GetWidth(), panel.GetHeight and panel:GetHeight())
+        panel:SetSize(cw, ch)
+        BGM.SavePanelLayout()
+        BGM.LayoutPanel()
+    end)
+    panel.grip = grip
 
     -- Let Escape close the panel like other Blizzard windows.
     if type(UISpecialFrames) == "table" then
         table.insert(UISpecialFrames, "BlackGrokMountainPanel")
     end
     panel:Hide()
+    BGM.LayoutPanel()
     return panel
 end
 
@@ -833,12 +993,12 @@ end
 
 local function printHelp()
     print(PREFIX .. "commands:")
-    print("  /bgm               open or close the panel; type a question and press Enter to ask the bot")
+    print("  /bgm               open or close the panel and search bundled quests; ask the bot on the HUD with " .. HUD_HOTKEY)
     print("  /bgm find <text>   search bundled quest help, e.g. /bgm find Mankrik")
     print("  /bgm minimap       restore the Grok minimap button")
     print("  /bgm bot [name] show or choose the bot: blackgrok, donald, ultron")
     print("  /bgm opacity <0-100> set the panel background opacity")
-    print("  /bgm ask <question> send a question to the selected bot")
+    print("  /bgm ask <question> show how to ask the selected bot (press " .. HUD_HOTKEY .. " and type on the HUD)")
     print("  /bgm status        show the latest snapshot status")
     print("  /bgm snapshot      record a fresh snapshot now")
     print("  /bgm help          show this help")
